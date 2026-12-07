@@ -14,7 +14,7 @@ router.get('/users', need('admin'), wrap(async (_req, res) => {
   res.json(users.map(({ id, email, name, role, created_at }) => ({ id, email, name, role, created_at })));
 }));
 
-// Admin tạo được mọi vai trò; HR chỉ tạo tài khoản Nhân viên.
+// Admin tạo HR/Manager/Employee; chỉ đăng ký đầu tiên mới tạo được Admin.
 router.post('/users', need('admin', 'hr'), wrap(async (req, res) => {
   const b = req.body || {};
   const name = String(b.name || '').trim();

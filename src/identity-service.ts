@@ -200,6 +200,10 @@ export class IdentityService implements OnModuleDestroy {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const count = this.db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number };
+      if (input.role === 'admin' && !input.onlyIfFirstAdmin) {
+        this.db.exec('ROLLBACK');
+        throw new ForbiddenException('Chỉ tài khoản Admin đầu tiên được tạo qua đăng ký ban đầu.');
+      }
       if (input.onlyIfFirstAdmin && count.count > 0) {
         this.db.exec('ROLLBACK');
         throw new ForbiddenException('Đăng ký tự do đã đóng. Vui lòng liên hệ Admin hoặc HR để được cấp tài khoản.');
@@ -579,9 +583,12 @@ export class IdentityService implements OnModuleDestroy {
 
   updateRole(id: number, role: string) {
     if (!ROLES.includes(role)) throw new BadRequestException('Vai trò không hợp lệ');
-    const user = this.db.prepare('SELECT id, email FROM users WHERE id = ?').get(id) as
-      { id: number; email: string } | undefined;
+    const user = this.db.prepare('SELECT id, email, role FROM users WHERE id = ?').get(id) as
+      { id: number; email: string; role: string } | undefined;
     if (!user) throw new NotFoundException('Không tìm thấy tài khoản');
+    if (role === 'admin' && user.role !== 'admin') {
+      throw new ForbiddenException('Không thể cấp thêm vai trò Admin sau khi đã tạo Admin đầu tiên.');
+    }
     this.db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, id);
     return { ok: true, user_email: user.email };
   }

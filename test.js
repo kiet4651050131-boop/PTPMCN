@@ -505,6 +505,7 @@ const rejectedLeaveDate = futureBusinessDates(6, 1)[0];
   ok((await mk({ name: 'Trung', email: 'an@cty.vn' })).s === 409, 'trung email');
   ok((await mk({ name: 'X', email: 'bad' })).s === 400, 'email tao tai khoan sai');
   ok((await mk({ name: 'X', email: 'x@cty.vn', role: 'boss' })).s === 400, 'vai tro sai');
+  ok((await mk({ name: 'Admin 2', email: 'a2@cty.vn', role: 'admin' })).s === 403, 'admin khong tao duoc admin thu hai');
   ok((await mk({ name: 'X', email: 'x@cty.vn', password: '1234567' })).s === 400, 'mat khau ngan');
   const gen = (await call('POST', '/users', { name: 'Gen', email: 'gen@cty.vn' }, A)).d;
   ok(gen.temporaryPassword && gen.temporaryPassword.length >= 8, 'khong gui mat khau thi sinh mat khau tam');
@@ -604,6 +605,7 @@ const rejectedLeaveDate = futureBusinessDates(6, 1)[0];
 
   // Quan ly
   const mgrId = (await call('GET', '/users', null, A)).d.find((u) => u.email === 'binh@cty.vn').id;
+  ok((await call('PUT', `/users/${mgrId}/role`, { role: 'admin' }, A)).s === 403, 'khong nang tai khoan khac thanh admin');
   ok((await call('PUT', `/users/${mgrId}/role`, { role: 'manager' }, A)).s === 200, 'doi vai tro');
   const me = (await call('GET', '/employees', null, U2)).d[0];
   await call('PUT', '/employees/' + me.id, { department_id: dept.id }, A);

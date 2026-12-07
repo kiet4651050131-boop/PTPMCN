@@ -824,6 +824,7 @@ paths:
       tags: [Administration]
       operationId: createUser
       summary: Create a user account
+      description: Admin accounts are reserved for the first account created through initial registration. This endpoint rejects attempts to create another Admin.
       requestBody:
         required: true
         content:
@@ -837,6 +838,7 @@ paths:
       tags: [Administration]
       operationId: updateUserRole
       summary: Change a user's role
+      description: Existing Admin accounts may be retained or demoted, but non-Admin accounts cannot be promoted to Admin.
       parameters:
         - $ref: '#/components/parameters/Id'
       requestBody:
