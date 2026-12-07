@@ -6,7 +6,7 @@ Backend: Node.js + NestJS (Express adapter) + TypeScript + SQLite (`node:sqlite`
 
 - API Gateway chạy riêng trên cổng `PORT` (mặc định `3000`), phục vụ giao diện và chuyển tiếp nguyên trạng `/api/*` qua HTTP đến HRM Core Service.
 - HRM Core Service chạy riêng trên `CORE_PORT` (mặc định `3100`) và sở hữu `DB_FILE`.
-- Email/Notification Service chạy riêng trên `EMAIL_PORT` (mặc định `3200`), nhận lệnh email, thông báo và audit từ Core qua HTTP có xác thực nội bộ. Service sở hữu `EMAIL_DB_FILE`, chứa `email_dispatches`, `notifications` và `audit_logs`; không lưu nội dung email hay khóa ngoại sang bảng users. Đây là process duy nhất giữ cấu hình/credential SMTP.
+- Email/Notification Service chạy riêng trên `EMAIL_PORT` (mặc định `3200`), nhận email khôi phục mật khẩu từ Identity và thông báo/audit trong ứng dụng từ Core qua HTTP có xác thực nội bộ. Service sở hữu `EMAIL_DB_FILE`, chứa `email_dispatches`, `notifications` và `audit_logs`; không lưu nội dung email hay khóa ngoại sang bảng users. Đây là process duy nhất giữ cấu hình/credential SMTP.
 - Config Service chạy riêng trên `CONFIG_PORT` (mặc định `3300`), sở hữu `CONFIG_DB_FILE` và lưu `settings`/`holidays`. Core gọi service qua HTTP; các nghiệp vụ đồng bộ trong Core đọc cache trong bộ nhớ, được nạp lúc khởi động và làm mới mỗi 30 giây.
 - Identity Service chạy riêng trên `IDENTITY_PORT` (mặc định `3001`), sở hữu `IDENTITY_DB_FILE` và lưu `users`/`password_reset_tokens`. Chỉ Identity giữ `JWT_SECRET`, băm mật khẩu và phát hành token. Gateway gọi introspection qua HTTP, cache danh tính tối đa 30 giây rồi gắn các header đã xác thực khi chuyển tiếp request; Core không tự xác minh JWT.
 - Employee Service chạy riêng trên `EMPLOYEE_PORT` (mặc định `3002`), sở hữu `EMPLOYEE_DB_FILE` và lưu nhân viên, phòng ban, chức danh, lịch sử nhân viên. Core và các phân hệ khác lấy dữ liệu nhân viên qua API nội bộ; không JOIN hoặc đọc trực tiếp DB của Employee.
@@ -16,11 +16,11 @@ Backend: Node.js + NestJS (Express adapter) + TypeScript + SQLite (`node:sqlite`
 - Gateway không truy cập database. Lệnh `npm start` khởi chạy cả chín process; các service kiểm tra health trước khi nhận lưu lượng.
 - Gateway áp dụng timeout `GATEWAY_TIMEOUT_MS` (mặc định 35 giây); lỗi kết nối hoặc timeout trả HTTP 503 với mã `CORE_SERVICE_UNAVAILABLE`.
 - Gateway áp dụng `IDENTITY_SERVICE_TIMEOUT_MS` (mặc định 3 giây); nếu Identity không khả dụng, request cần đăng nhập trả HTTP 503.
-- Core áp dụng timeout `EMAIL_SERVICE_TIMEOUT_MS` cho email; các lệnh thông báo/audit dùng `NOTIFICATION_SERVICE_TIMEOUT_MS`, không chặn nghiệp vụ và ghi lỗi nếu gửi thất bại.
+- Identity áp dụng timeout `EMAIL_SERVICE_TIMEOUT_MS` khi gửi email khôi phục mật khẩu; Core dùng `NOTIFICATION_SERVICE_TIMEOUT_MS` cho thông báo/audit trong ứng dụng, không chặn nghiệp vụ và ghi lỗi nếu gửi thất bại.
 - Core áp dụng `CONFIG_SERVICE_TIMEOUT_MS` khi gọi Config Service. Nếu service tạm ngừng, các phép tính nghiệp vụ tiếp tục dùng bản cache cuối cùng; API cấu hình trả lỗi 503 khi không thể liên lạc với service.
 - Gateway ghi đè `X-Forwarded-For` bằng địa chỉ client do Express xác định; Core chỉ tin header proxy từ loopback. Nếu đặt Nginx/Caddy trước Gateway, cấu hình `GATEWAY_TRUST_PROXY` theo đúng số hop hoặc subnet proxy tin cậy.
 - Hợp đồng REST công khai được mô tả trong [`contracts/hrm-api.yaml`](./contracts/hrm-api.yaml) theo OpenAPI 3.1.
-- Hợp đồng nội bộ Core → Email/Notification Service được mô tả trong [`contracts/email-service.openapi.yaml`](./contracts/email-service.openapi.yaml).
+- Hợp đồng nội bộ Identity/Core → Email/Notification Service được mô tả trong [`contracts/email-service.openapi.yaml`](./contracts/email-service.openapi.yaml).
 - Hợp đồng nội bộ Core → Config Service được mô tả trong [`contracts/config-service.openapi.yaml`](./contracts/config-service.openapi.yaml).
 - Hợp đồng nội bộ Gateway/Core → Identity Service được mô tả trong [`contracts/identity-service.openapi.yaml`](./contracts/identity-service.openapi.yaml).
 - Hợp đồng Identity → Core cho thao tác bảo đảm hồ sơ nhân viên được mô tả trong [`contracts/core-internal.openapi.yaml`](./contracts/core-internal.openapi.yaml).
@@ -43,14 +43,21 @@ Backend: Node.js + NestJS (Express adapter) + TypeScript + SQLite (`node:sqlite`
 
 ```bash
 npm install
-cp .env.example .env        # rồi điền JWT_SECRET (xem hướng dẫn trong file)
 npm start                   # tự biên dịch và chạy Gateway, Core, Email, Config, Identity, Employee, Leave, Attendance, Payroll
 npm test                    # chạy bộ kiểm thử API 
 ```
 
+Trên Windows PowerShell, sao chép cấu hình mẫu trước khi chạy lần đầu:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Sau đó điền `JWT_SECRET` và các cấu hình cần thiết trong `.env`. Nếu hệ thống đang chạy khi cập nhật mã, dừng tiến trình `npm start` cũ bằng `Ctrl+C`, chạy lại `npm start`, rồi tải lại trình duyệt bằng `Ctrl+F5`.
+
 Trong môi trường production, đặt `INTERNAL_SERVICE_TOKEN` thành chuỗi ngẫu nhiên dài; không dùng token mặc định dành cho development. Các lệnh `npm run start:core`, `npm run start:gateway`, `npm run start:email`, `npm run start:config`, `npm run start:identity`, `npm run start:employee`, `npm run start:leave`, `npm run start:attendance` và `npm run start:payroll` khởi chạy từng process riêng. Nếu chạy Core riêng, phải khởi động Identity, Email/Notification, Config, Employee, Leave, Attendance và Payroll Service trước.
 
-Chấm công hiện dùng trực tiếp nút **Check-in/Check-out** trên giao diện web; không yêu cầu camera, xác minh khuôn mặt hay kết nối chatbot. Mỗi thao tác được ghi nhận với nguồn `web`. Hệ thống vẫn kiểm tra hồ sơ nhân viên, chấm công trùng, kỳ lương đã chốt và các ngày nghỉ đã duyệt.
+Chấm công hiện dùng trực tiếp nút **Check-in/Check-out** trên giao diện web; hệ thống không còn luồng kiosk/xác minh khuôn mặt hoặc chatbot. Mỗi thao tác được ghi nhận với nguồn `web`. Hệ thống vẫn kiểm tra hồ sơ nhân viên, chấm công trùng, kỳ lương đã chốt và ngày nghỉ cả ngày đã duyệt. Nhân viên vẫn có thể gửi yêu cầu bổ sung chấm công cho ngày trước đó để HR/Admin xử lý.
 
 Employee Service (`EMPLOYEE_PORT`, mặc định 3002) đã sở hữu dữ liệu nhân viên/tổ chức/lịch sử trong `employee.db`; các route và caller đã chuyển sang API.
 
@@ -60,25 +67,7 @@ Khi phát triển có hot reload, chạy `npm run dev:identity`, `npm run dev:em
 
 Lần chạy đầu tiên, màn hình đăng nhập có nút tạo **tài khoản Admin đầu tiên**. Sau đó đăng ký tự do **đóng hẳn**: Admin tạo tài khoản ở tab "Tài khoản" (hệ thống sinh mật khẩu tạm, hiện một lần để chuyển cho nhân viên). HR tạo được tài khoản Nhân viên qua API `POST /api/users`; Admin tạo và đổi được mọi vai trò. Mật khẩu tối thiểu 8 ký tự. Tài khoản mới và tài khoản được Admin đặt lại mật khẩu phải đổi mật khẩu ở lần đăng nhập tiếp theo; khi nâng cấp hệ thống, các tài khoản hiện có cũng cần đổi mật khẩu một lần.
 
-Để bật email, điền `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` và `APP_URL` vào `.env`. Nhà cung cấp email cần cho phép gửi SMTP (Gmail yêu cầu App Password; không dùng mật khẩu đăng nhập Gmail). `APP_URL` phải là URL trang web mà người dùng truy cập; môi trường thật bắt buộc dùng HTTPS (HTTP chỉ được chấp nhận cho localhost). Liên kết đặt lại có hiệu lực 30 phút, chỉ dùng một lần; token chỉ lưu dạng băm trong CSDL. Hệ thống cũng gửi email khi có đơn nghỉ/tăng ca cần xử lý, khi nhân viên nhận kết quả và khi phiếu lương được chốt (email không chứa số liệu lương). Nếu SMTP chưa cấu hình hoặc gửi email quy trình thất bại, lỗi được ghi vào log; thao tác nghiệp vụ vẫn được lưu.
-
-## Two-factor authentication (Admin/HR)
-
-Admin và HR cần nhập thêm mã 6 số từ ứng dụng Authenticator sau khi đăng nhập bằng mật khẩu. Khi đăng nhập lần đầu, hệ thống hiển thị secret để thêm thủ công vào ứng dụng; sau khi xác nhận, hệ thống cấp 10 mã khôi phục dùng một lần.
-
-Thiết lập trong môi trường chạy:
-
-```env
-TWOFA_ENCRYPTION_KEY=<64 ký tự hex hoặc base64 của 32 byte> # production; local có khóa mặc định ổn định
-```
-
-Tạo khóa an toàn bằng Node.js:
-
-```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-```
-
-2FA là tính năng tùy chọn dành cho Admin/HR: người dùng bật trong Hồ sơ cá nhân, sau đó các lần đăng nhập tiếp theo mới yêu cầu mã OTP. Không commit khóa mã hóa vào Git; môi trường production phải đặt `TWOFA_ENCRYPTION_KEY` riêng.
+Để bật email khôi phục mật khẩu, điền `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` và `APP_URL` vào `.env`. Nhà cung cấp email cần cho phép gửi SMTP (Gmail yêu cầu App Password; không dùng mật khẩu đăng nhập Gmail). `APP_URL` phải là URL trang web mà người dùng truy cập; môi trường thật bắt buộc dùng HTTPS (HTTP chỉ được chấp nhận cho localhost). Liên kết đặt lại có hiệu lực 30 phút, chỉ dùng một lần; token chỉ lưu dạng băm trong CSDL. Các cập nhật về đơn nghỉ, tăng ca và phiếu lương chỉ gửi thông báo trong ứng dụng, không gửi email quy trình. Nếu SMTP chưa cấu hình hoặc email khôi phục không gửi được, hệ thống báo lỗi rõ ràng để người dùng thử lại hoặc liên hệ Admin.
 
 ## Chức năng
 - Đăng ký, đăng nhập (giới hạn đăng nhập sai), đổi mật khẩu, khôi phục mật khẩu qua email, Admin cấp mật khẩu tạm ngẫu nhiên và bắt đổi ở lần đăng nhập tiếp theo
@@ -87,7 +76,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 - Hồ sơ nhân viên: thêm, sửa, xóa, tìm kiếm, lọc phòng ban, phân trang, import và xuất CSV; kiểm tra email, số điện thoại (7–15 chữ số) và ngày vào làm
 - Hồ sơ hiện chưa lưu ngày sinh nên chưa thể kiểm tra ngày sinh trong tương lai.
 - **Tổng quan**: số liệu theo vai trò, trạng thái chấm công trong ngày, phép còn lại; biểu đồ donut tình hình chấm công và biểu đồ cột quỹ lương
-- **Chấm công**: check-in/out trên web, bảng công tháng, chi tiết từng ngày, HR sửa tay, import file máy chấm công, lọc theo phòng ban/tên/mã, phân trang và xuất CSV theo tháng
+- **Chấm công**: check-in/out trực tiếp bằng nút trên web, bảng công tháng, chi tiết từng ngày, HR sửa tay, nhân viên gửi yêu cầu bổ sung công, import file máy chấm công, lọc theo phòng ban/tên/mã, phân trang và xuất CSV theo tháng
 - **Nghỉ phép**: tạo đơn (cả ngày/nửa ngày), luồng duyệt Quản lý → HR, số dư phép năm, lọc trạng thái/tháng/phòng ban/tên/mã và phân trang, hủy đơn
 - **Tăng ca**: đề nghị → Quản lý duyệt → HR xác nhận; chỉ giờ đã duyệt mới được đưa vào kỳ lương; lọc tháng/phòng ban/tên/mã và phân trang
 - **Lương**: thiết lập lương từng người, kỳ lương, tính tự động từ bảng công và tăng ca đã duyệt, BHXH/BHYT/BHTN, thuế TNCN lũy tiến, thưởng/phạt/tạm ứng, chốt kỳ, phiếu lương, in/lưu PDF từ trình duyệt, xuất CSV; nhân viên xem lương tạm tính trong tháng và gửi yêu cầu ứng lương để HR/Admin duyệt
@@ -133,10 +122,10 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 1. Đặt `NODE_ENV=production`, `JWT_SECRET` dài ngẫu nhiên (chỉ Identity nhận giá trị này) và `INTERNAL_SERVICE_TOKEN` dài ít nhất 32 byte.
 2. **Bắt buộc chạy sau HTTPS** (Nginx/Caddy làm reverse proxy). Nếu dùng proxy, cấu hình `GATEWAY_TRUST_PROXY` đúng với proxy tin cậy để giới hạn đăng nhập tính đúng IP; không bật trust proxy rộng nếu chưa kiểm soát được nguồn kết nối.
 3. Chạy bằng `npm start` hoặc `docker build -t hrm . && docker run -d -p 3000:3000 -v hrm-data:/app/data --env-file .env hrm`. Chỉ expose cổng Gateway ra ngoài; Core Service mặc định chỉ bind loopback.
-4. **Sao lưu** toàn bộ thư mục `data/` hằng ngày (bao gồm `hrm.db`, `email.db`, `config.db`, `identity.db` và `employee.db`), và thử khôi phục ít nhất một lần.
+4. **Sao lưu** toàn bộ thư mục `data/` hằng ngày (bao gồm `hrm.db`, `email.db`, `config.db`, `identity.db`, `employee.db`, `leave.db`, `attendance.db` và `payroll.db`), và thử khôi phục ít nhất một lần.
 
 ## Giới hạn hiện tại
-- Upload và lưu file hợp đồng/giấy tờ, thông báo email (ngoại trừ email khôi phục mật khẩu)
+- Upload và lưu file hợp đồng/giấy tờ
 - Ca làm việc linh hoạt, hệ số tăng ca riêng theo ngày thường/ngày nghỉ/ngày lễ, sơ đồ tổ chức dạng cây, lịch sử điều chuyển công tác
 - Thuế: chưa xử lý trường hợp cá nhân không cư trú (20%) hoặc hợp đồng dưới 3 tháng (10%); chưa có quyết toán thuế cuối năm
 - Phép năm chưa tính theo thâm niên và chưa cộng dồn sang năm sau; đơn nghỉ không được vắt qua năm
