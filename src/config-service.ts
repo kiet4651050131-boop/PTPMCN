@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
 import {
   BadRequestException,
   ConflictException,
@@ -23,9 +24,13 @@ import {
 
 const DEFAULT_SETTINGS = {
   work_start: '08:30',
+  late_grace_minutes: '2',
   work_saturday: '0',
   annual_leave_days: '12',
   overtime_rate: '1.5',
+  ot_weekday_rate: '1.5',
+  ot_weekend_rate: '2',
+  ot_holiday_rate: '3',
   bhxh_rate: '8',
   bhyt_rate: '1.5',
   bhtn_rate: '1',
@@ -34,10 +39,40 @@ const DEFAULT_SETTINGS = {
   personal_deduction: '15500000',
   dependent_deduction: '6200000',
   tax_brackets: '10000000:5;30000000:10;60000000:20;100000000:30;*:35',
+  office_ip_mode: 'off',
+  overtime_mode: 'require_approval',
+  ot_min_minutes: '30',
+  attendance_mode: 'face_required',
+  attendance_emergency_reason: '',
+  attendance_emergency_until: '',
+  payroll_auto_draft_enabled: '1',
+  payroll_auto_draft_time: '00:30',
+  payroll_auto_lock_enabled: '1',
+  payroll_auto_lock_day: '3',
+  payroll_auto_lock_time: '08:00',
 };
 const SETTINGS_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 const MONEY_KEYS = new Set(['cap_bhxh', 'cap_bhtn', 'personal_deduction', 'dependent_deduction']);
 const PERCENT_KEYS = new Set(['bhxh_rate', 'bhyt_rate', 'bhtn_rate']);
+const OVERTIME_DAY_RATE_KEYS = new Set(['ot_weekday_rate', 'ot_weekend_rate', 'ot_holiday_rate']);
+
+function normalizeIp(value: string) {
+  let ip = String(value || '').trim();
+  if (ip.startsWith('::ffff:') && net.isIP(ip.slice(7)) === 4) ip = ip.slice(7);
+  if (ip === '::1') ip = '127.0.0.1';
+  return net.isIP(ip) ? ip : null;
+}
+
+function parseCidr(value: string) {
+  const parts = String(value || '').trim().split('/');
+  const address = normalizeIp(parts[0]);
+  if (!address || parts.length > 2) throw new BadRequestException('CIDR hoặc IP mạng văn phòng không hợp lệ');
+  const family = net.isIP(address);
+  const max = family === 4 ? 32 : 128;
+  const prefix = parts.length === 1 ? max : Number(parts[1]);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > max) throw new BadRequestException('CIDR hoặc IP mạng văn phòng không hợp lệ');
+  return { cidr: `${address}/${prefix}`, address, prefix, family };
+}
 
 function validDate(value: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -81,6 +116,10 @@ export class ConfigService implements OnModuleDestroy {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holidays (date TEXT PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS office_networks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, cidr TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+      );
     `);
     const insertDefault = this.db.prepare('INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)');
     Object.entries(DEFAULT_SETTINGS).forEach(([key, value]) => insertDefault.run(key, value));
@@ -101,14 +140,38 @@ export class ConfigService implements OnModuleDestroy {
       if (key === 'work_start' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
         throw new BadRequestException('Giờ bắt đầu làm việc không hợp lệ (HH:MM)');
       }
+      if ((key === 'payroll_auto_draft_time' || key === 'payroll_auto_lock_time') && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+        throw new BadRequestException('Giờ tự động tính/chốt lương không hợp lệ (HH:MM)');
+      }
+      if ((key === 'payroll_auto_draft_enabled' || key === 'payroll_auto_lock_enabled') && !['0', '1'].includes(value)) {
+        throw new BadRequestException('Công tắc tự động lương phải là Bật (1) hoặc Tắt (0)');
+      }
+      if (key === 'payroll_auto_lock_day' && !(Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 28)) {
+        throw new BadRequestException('Ngày tự động chốt lương phải là số nguyên từ 1 đến 28');
+      }
       if (key === 'work_saturday' && !['0', '1'].includes(value)) {
         throw new BadRequestException('Giá trị thứ Bảy không hợp lệ');
+      }
+      if (key === 'office_ip_mode' && !['off', 'warn', 'block'].includes(value)) {
+        throw new BadRequestException('Chế độ kiểm tra IP phải là off, warn hoặc block');
+      }
+      if (key === 'overtime_mode' && !['require_approval', 'auto_from_scan'].includes(value)) {
+        throw new BadRequestException('Chế độ tăng ca phải là require_approval hoặc auto_from_scan');
+      }
+      if (key === 'ot_min_minutes' && !(Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 180)) {
+        throw new BadRequestException('Số phút tăng ca tối thiểu phải từ 0 đến 180');
+      }
+      if (key === 'late_grace_minutes' && !(Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 30)) {
+        throw new BadRequestException('Số phút miễn trễ phải từ 0 đến 30');
       }
       if (key === 'annual_leave_days' && !(Number(value) >= 0 && Number(value) <= 60)) {
         throw new BadRequestException('Số ngày phép năm phải từ 0 đến 60');
       }
       if (key === 'overtime_rate' && !(Number(value) >= 1 && Number(value) <= 3)) {
         throw new BadRequestException('Hệ số tăng ca phải từ 1 đến 3');
+      }
+      if (OVERTIME_DAY_RATE_KEYS.has(key) && !(value !== '' && Number(value) >= 1 && Number(value) <= 5)) {
+        throw new BadRequestException('Hệ số tăng ca theo loại ngày phải từ 1 đến 5');
       }
       if (PERCENT_KEYS.has(key) && !(value !== '' && Number(value) >= 0 && Number(value) <= 100)) {
         throw new BadRequestException('Tỷ lệ phải từ 0 đến 100 (%)');
@@ -163,6 +226,43 @@ export class ConfigService implements OnModuleDestroy {
     }
     this.db.prepare('DELETE FROM holidays WHERE date = ?').run(date);
     return { ok: true, date };
+  }
+
+  listOfficeNetworks() {
+    return this.db.prepare('SELECT id, name, cidr, enabled, created_at FROM office_networks ORDER BY id').all();
+  }
+
+  addOfficeNetwork(input: { name: string; cidr: string }) {
+    const parsed = parseCidr(input?.cidr);
+    const name = String(input?.name || '').trim().slice(0, 100);
+    if (!name) throw new BadRequestException('Vui lòng nhập tên mạng văn phòng');
+    try {
+      const result = this.db.prepare('INSERT INTO office_networks(name, cidr, enabled) VALUES (?, ?, 1)')
+        .run(name, parsed.cidr);
+      return { id: Number(result.lastInsertRowid), name, cidr: parsed.cidr, enabled: 1 };
+    } catch (error) {
+      if (String(error).includes('UNIQUE')) throw new ConflictException('Mạng văn phòng đã tồn tại');
+      throw error;
+    }
+  }
+
+  updateOfficeNetwork(id: string, input: { name?: string; cidr?: string; enabled?: boolean }) {
+    const networkId = Number(id);
+    if (!Number.isSafeInteger(networkId) || networkId < 1) throw new BadRequestException('Mạng văn phòng không hợp lệ');
+    const current = this.db.prepare('SELECT * FROM office_networks WHERE id = ?').get(networkId) as { name: string; cidr: string; enabled: number } | undefined;
+    if (!current) throw new NotFoundException('Không tìm thấy mạng văn phòng');
+    const name = input?.name === undefined ? current.name : String(input.name).trim().slice(0, 100);
+    const cidr = input?.cidr === undefined ? current.cidr : parseCidr(input.cidr).cidr;
+    const enabled = input?.enabled === undefined ? current.enabled : (input.enabled ? 1 : 0);
+    if (!name) throw new BadRequestException('Vui lòng nhập tên mạng văn phòng');
+    this.db.prepare('UPDATE office_networks SET name = ?, cidr = ?, enabled = ? WHERE id = ?').run(name, cidr, enabled, networkId);
+    return { id: networkId, name, cidr, enabled };
+  }
+
+  deleteOfficeNetwork(id: string) {
+    const result = this.db.prepare('DELETE FROM office_networks WHERE id = ?').run(Number(id));
+    if (!result.changes) throw new NotFoundException('Không tìm thấy mạng văn phòng');
+    return { ok: true };
   }
 
   migrateLegacy(input: {
@@ -256,6 +356,30 @@ class ConfigController {
   ) {
     this.authorize(token);
     return this.configService.deleteHoliday(date);
+  }
+
+  @Get('/internal/v1/office-networks')
+  officeNetworks(@Headers('x-internal-service-token') token: string | undefined) {
+    this.authorize(token);
+    return this.configService.listOfficeNetworks();
+  }
+
+  @Post('/internal/v1/office-networks')
+  addOfficeNetwork(@Headers('x-internal-service-token') token: string | undefined, @Body() body: { name: string; cidr: string }) {
+    this.authorize(token);
+    return this.configService.addOfficeNetwork(body);
+  }
+
+  @Put('/internal/v1/office-networks/:id')
+  updateOfficeNetwork(@Headers('x-internal-service-token') token: string | undefined, @Param('id') id: string, @Body() body: { name?: string; cidr?: string; enabled?: boolean }) {
+    this.authorize(token);
+    return this.configService.updateOfficeNetwork(id, body);
+  }
+
+  @Delete('/internal/v1/office-networks/:id')
+  deleteOfficeNetwork(@Headers('x-internal-service-token') token: string | undefined, @Param('id') id: string) {
+    this.authorize(token);
+    return this.configService.deleteOfficeNetwork(id);
   }
 
   @Post('/internal/v1/migrate')

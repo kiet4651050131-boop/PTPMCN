@@ -1,8 +1,10 @@
 const router = require('express').Router();
-const { audit } = require('../db');
+const { audit, notifyUser } = require('../db');
 const { auth, need, wrap } = require('../middleware');
 const L = require('../lib');
-const { callConfigService } = require('../config-client');
+const { callConfigService, officeNetworks, createOfficeNetwork, updateOfficeNetwork, deleteOfficeNetwork } = require('../config-client');
+const { normalizeIp } = require('../office-network');
+const { usersByRoles } = require('../identity-client');
 const {
   setSettingsCache,
   addHolidayCache,
@@ -14,11 +16,62 @@ router.use(auth);
 /* ----- Cấu hình hệ thống (Admin/HR) ----- */
 const MONEY = ['cap_bhxh', 'cap_bhtn', 'personal_deduction', 'dependent_deduction'];
 const PERCENT = ['bhxh_rate', 'bhyt_rate', 'bhtn_rate'];
-const KEYS = ['work_start', 'work_saturday', 'annual_leave_days', 'overtime_rate', ...PERCENT, ...MONEY, 'tax_brackets'];
+const OVERTIME_DAY_RATES = ['ot_weekday_rate', 'ot_weekend_rate', 'ot_holiday_rate'];
+const KEYS = [
+  'work_start', 'late_grace_minutes', 'work_saturday', 'annual_leave_days', 'overtime_rate', ...OVERTIME_DAY_RATES,
+  'office_ip_mode', ...PERCENT, ...MONEY, 'tax_brackets', 'overtime_mode', 'ot_min_minutes',
+  'payroll_auto_draft_enabled', 'payroll_auto_draft_time', 'payroll_auto_lock_enabled', 'payroll_auto_lock_day', 'payroll_auto_lock_time',
+];
 
 router.get('/settings', need('admin', 'hr'), wrap(async (_req, res) => {
   const settings = await callConfigService('/internal/v1/settings');
   res.json(settings);
+}));
+
+// Trạng thái vận hành không chứa dữ liệu nhạy cảm; mọi tài khoản đã đăng nhập
+// được đọc để giao diện biết có phải chuyển sang Kiosk hay không.
+router.get('/attendance-mode', wrap(async (_req, res) => {
+  const settings = await callConfigService('/internal/v1/settings');
+  const until = settings.attendance_mode === 'emergency' ? Date.parse(settings.attendance_emergency_until || '') : NaN;
+  if (settings.attendance_mode === 'emergency' && (!Number.isFinite(until) || until <= Date.now())) {
+    await callConfigService('/internal/v1/settings', { method: 'PUT', body: {
+      attendance_mode: 'face_required', attendance_emergency_reason: '', attendance_emergency_until: '',
+    } });
+    setSettingsCache({ ...settings, attendance_mode: 'face_required', attendance_emergency_reason: '', attendance_emergency_until: '' });
+    return res.json({ mode: 'face_required', reason: '', until: null });
+  }
+  res.json({ mode: settings.attendance_mode || 'face_required', reason: settings.attendance_emergency_reason || '', until: settings.attendance_emergency_until || null });
+}));
+
+router.put('/attendance-mode', need('admin'), wrap(async (req, res) => {
+  const mode = String(req.body?.mode || '');
+  if (mode === 'face_required') {
+    await callConfigService('/internal/v1/settings', { method: 'PUT', body: {
+      attendance_mode: 'face_required', attendance_emergency_reason: '', attendance_emergency_until: '',
+    } });
+    setSettingsCache({ ...(await callConfigService('/internal/v1/settings')), attendance_mode: 'face_required', attendance_emergency_reason: '', attendance_emergency_until: '' });
+    audit(req.user, 'Tắt chế độ chấm công khẩn cấp');
+    const recipients = await usersByRoles(['admin', 'hr']);
+    recipients.forEach((user) => notifyUser(user.id, 'Đã tắt chế độ khẩn cấp', `Chế độ chấm công bằng tay đã được ${req.user.email} tắt. Hệ thống quay về bắt buộc Kiosk khuôn mặt.`, '/cfg'));
+    return res.json({ ok: true, mode: 'face_required', until: null });
+  }
+  if (mode !== 'emergency') return res.status(400).json({ error: 'Chế độ chấm công không hợp lệ' });
+  const reason = String(req.body?.reason || '').trim();
+  const until = String(req.body?.until || '').trim();
+  const endOfDay = new Date(`${L.today()}T23:59:59+07:00`).getTime();
+  const untilMs = Date.parse(until);
+  if (reason.length < 3) return res.status(400).json({ error: 'Lý do bật khẩn cấp là bắt buộc' });
+  if (!Number.isFinite(untilMs) || untilMs <= Date.now() || untilMs > endOfDay) {
+    return res.status(400).json({ error: 'Thời hạn phải nằm trong hôm nay và lớn hơn thời điểm hiện tại' });
+  }
+  const result = await callConfigService('/internal/v1/settings', { method: 'PUT', body: {
+    attendance_mode: 'emergency', attendance_emergency_reason: reason.slice(0, 300), attendance_emergency_until: new Date(untilMs).toISOString(),
+  } });
+  setSettingsCache(result.settings);
+  audit(req.user, `Bật chấm công khẩn cấp đến ${new Date(untilMs).toISOString()}: ${reason.slice(0, 120)}`);
+  const recipients = await usersByRoles(['admin', 'hr']);
+  recipients.forEach((user) => notifyUser(user.id, 'Đã bật chế độ chấm công khẩn cấp', `Admin ${req.user.email} đã bật chấm công bằng tay đến ${new Date(untilMs).toLocaleString('vi-VN')}. Lý do: ${reason.slice(0, 180)}`, '/cfg'));
+  res.json({ ok: true, mode: 'emergency', reason, until: new Date(untilMs).toISOString() });
 }));
 
 router.put('/settings', need('admin', 'hr'), wrap(async (req, res) => {
@@ -28,9 +81,16 @@ router.put('/settings', need('admin', 'hr'), wrap(async (req, res) => {
     if (!KEYS.includes(k)) return res.status(400).json({ error: `Cấu hình không hợp lệ: ${k}` });
     const v = String(b[k]).trim();
     if (k === 'work_start' && !L.validTime(v)) return res.status(400).json({ error: 'Giờ bắt đầu làm việc không hợp lệ (HH:MM)' });
+    if ((k === 'payroll_auto_draft_time' || k === 'payroll_auto_lock_time') && !L.validTime(v)) return res.status(400).json({ error: 'Giờ tự động tính/chốt lương không hợp lệ (HH:MM)' });
+    if ((k === 'payroll_auto_draft_enabled' || k === 'payroll_auto_lock_enabled') && !['0', '1'].includes(v)) return res.status(400).json({ error: 'Công tắc tự động lương phải là Bật hoặc Tắt' });
+    if (k === 'payroll_auto_lock_day' && !(Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 28)) return res.status(400).json({ error: 'Ngày tự động chốt lương phải từ 1 đến 28' });
+    if (k === 'ot_min_minutes' && !(Number.isInteger(Number(v)) && Number(v) >= 0 && Number(v) <= 180)) return res.status(400).json({ error: 'Số phút tăng ca tối thiểu phải từ 0 đến 180' });
     if (k === 'work_saturday' && !['0', '1'].includes(v)) return res.status(400).json({ error: 'Giá trị thứ Bảy không hợp lệ' });
+    if (k === 'late_grace_minutes' && !(Number.isInteger(Number(v)) && Number(v) >= 0 && Number(v) <= 30)) return res.status(400).json({ error: 'Số phút miễn trễ phải từ 0 đến 30' });
     if (k === 'annual_leave_days' && !(Number(v) >= 0 && Number(v) <= 60)) return res.status(400).json({ error: 'Số ngày phép năm phải từ 0 đến 60' });
     if (k === 'overtime_rate' && !(Number(v) >= 1 && Number(v) <= 3)) return res.status(400).json({ error: 'Hệ số tăng ca phải từ 1 đến 3' });
+    if (OVERTIME_DAY_RATES.includes(k) && !(v !== '' && Number(v) >= 1 && Number(v) <= 5)) return res.status(400).json({ error: 'Hệ số tăng ca theo loại ngày phải từ 1 đến 5' });
+    if (k === 'office_ip_mode' && !['off', 'warn', 'block'].includes(v)) return res.status(400).json({ error: 'Chế độ kiểm tra IP phải là off, warn hoặc block' });
     if (PERCENT.includes(k) && !(v !== '' && Number(v) >= 0 && Number(v) <= 100)) return res.status(400).json({ error: 'Tỷ lệ phải từ 0 đến 100 (%)' });
     if (MONEY.includes(k) && !(v !== '' && Number.isInteger(Number(v)) && Number(v) >= 0)) return res.status(400).json({ error: 'Số tiền phải là số nguyên không âm' });
     out[k] = v;
@@ -39,6 +99,46 @@ router.put('/settings', need('admin', 'hr'), wrap(async (req, res) => {
   setSettingsCache(result.settings);
   audit(req.user, `Đổi cấu hình: ${Object.keys(out).join(', ')}`);
   res.json({ ok: true });
+}));
+
+router.get('/office-networks', need('admin', 'hr'), wrap(async (_req, res) => res.json(await officeNetworks())));
+
+router.post('/office-networks', need('admin', 'hr'), wrap(async (req, res) => {
+  const result = await createOfficeNetwork({ name: String(req.body?.name || '').trim(), cidr: String(req.body?.cidr || '').trim() });
+  audit(req.user, `Thêm mạng văn phòng ${result.cidr}`);
+  res.status(201).json(result);
+}));
+
+router.put('/office-networks/:id', need('admin', 'hr'), wrap(async (req, res) => {
+  const result = await updateOfficeNetwork(req.params.id, req.body || {});
+  audit(req.user, `Cập nhật mạng văn phòng ${result.cidr}`);
+  res.json(result);
+}));
+
+router.delete('/office-networks/:id', need('admin', 'hr'), wrap(async (req, res) => {
+  const result = await deleteOfficeNetwork(req.params.id);
+  audit(req.user, `Xóa mạng văn phòng #${req.params.id}`);
+  res.json(result);
+}));
+
+router.get('/my-ip', wrap(async (req, res) => {
+  const forwarded = req.headers['x-forwarded-for'];
+  const raw = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.ip;
+  const ip = normalizeIp(raw) || 'unknown';
+  res.json({ ip });
+}));
+
+router.post('/office-networks/current', need('admin', 'hr'), wrap(async (req, res) => {
+  const forwarded = req.headers['x-forwarded-for'];
+  const raw = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.ip;
+  const ip = normalizeIp(raw);
+  if (!ip) return res.status(400).json({ error: 'Không xác định được IP hiện tại' });
+  const result = await createOfficeNetwork({
+    name: String(req.body?.name || `Mạng hiện tại (${ip})`).trim(),
+    cidr: `${ip}/32`,
+  });
+  audit(req.user, `Thêm IP hiện tại vào mạng văn phòng ${ip}`);
+  res.status(201).json(result);
 }));
 
 /* ----- Ngày lễ (mọi người xem được, Admin/HR chỉnh sửa) ----- */

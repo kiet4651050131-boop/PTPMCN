@@ -617,7 +617,10 @@ export async function createApp() {
 
   server.disable('x-powered-by');
   server.set('trust proxy', 'loopback');
-  server.use(express.json({ limit: '1mb' }));
+  server.use((req: Request, res: Response, next: NextFunction) => {
+    const isKioskRequest = req.path === '/api/kiosk' || req.path.startsWith('/api/kiosk/');
+    express.json({ limit: isKioskRequest ? '2mb' : '1mb' })(req, res, next);
+  });
   server.use((_req: Request, res: Response, next: NextFunction) => {
     res.set({
       'X-Content-Type-Options': 'nosniff',
@@ -680,6 +683,8 @@ export async function createApp() {
   await migrateLeaveData();
   await migrateAttendanceData();
   await migratePayrollData();
+  const { ensureRichOrgCatalog } = require('../org-catalog') as { ensureRichOrgCatalog: () => Promise<unknown> };
+  await ensureRichOrgCatalog();
   const { refreshConfigCache, startConfigCacheRefresh } = require('../config-cache') as {
     refreshConfigCache: () => Promise<void>;
     startConfigCacheRefresh: () => void;

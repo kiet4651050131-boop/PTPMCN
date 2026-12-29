@@ -10,3 +10,7 @@ face-service/models/
 *.db
 *.db-shm
 *.db-wal
+
+face-samples/
+face-eval/
+data/

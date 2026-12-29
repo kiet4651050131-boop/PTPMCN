@@ -10,6 +10,7 @@ router.get('/status', wrap(async (_req, res) => {
 router.post('/forgot-password', wrap(async (req, res) => {
   const result = await callIdentityService('/internal/v1/auth/forgot-password', {
     method: 'POST',
+    timeoutEnv: 'IDENTITY_PASSWORD_RESET_TIMEOUT_MS',
     body: { email: (req.body || {}).email, ip: req.ip },
   });
   res.json(result);
@@ -73,16 +74,6 @@ router.post('/2fa/confirm', wrap(async (req, res) => {
 router.post('/2fa/verify', wrap(async (req, res) => {
   const result = await callIdentityService('/internal/v1/auth/2fa/verify', { method: 'POST', body: { challenge_token: req.body?.challenge_token, code: req.body?.code, ip: req.ip } });
   audit(result.user, 'Đăng nhập 2FA thành công');
-  res.json(result);
-}));
-
-router.post('/2fa/recovery-email', wrap(async (req, res) => {
-  res.json(await callIdentityService('/internal/v1/auth/2fa/recovery-email', { method: 'POST', body: { challenge_token: req.body?.challenge_token, ip: req.ip } }));
-}));
-
-router.post('/2fa/account-verification', wrap(async (req, res) => {
-  const result = await callIdentityService('/internal/v1/auth/2fa/account-verification', { method: 'POST', body: { challenge_token: req.body?.challenge_token, code: req.body?.code } });
-  audit(result.user, 'Xác minh tài khoản qua email và đăng nhập');
   res.json(result);
 }));
 

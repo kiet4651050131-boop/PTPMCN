@@ -5,9 +5,21 @@ const L = require('../lib');
 const {
   callEmployeeService, employeeById, employeeQuery, organization, recordEmployeeHistory,
 } = require('../employee-client');
-const { hasAttendanceForEmployee } = require('../attendance-client');
+const { hasAttendanceForEmployee, listShifts, setDefaultShift } = require('../attendance-client');
 const { hasLeaveOrOvertimeRequests } = require('../leave-client');
-const { payrollDataForEmployee } = require('../payroll-client');
+const { payrollDataForEmployee, payrollSalaries, upsertPayrollSalary, deletePayrollSalary } = require('../payroll-client');
+const { callFaceService } = require('../face-service-client');
+const { autoApplyOnPositionAssign } = require('../position-allowance');
+const { userByEmail, createIdentityUser } = require('../identity-client');
+const { validateEmployeeProfile, createEmployeeProfile, nextEmployeeCode } = require('../employee-onboard');
+
+async function removeFaceProfile(employeeId) {
+  try {
+    await callFaceService(`/internal/v1/profiles/${encodeURIComponent(employeeId)}`, { method: 'DELETE' });
+  } catch (error) {
+    if (error.statusCode !== 404) console.error(`Không xóa được mẫu khuôn mặt #${employeeId}:`, error.message);
+  }
+}
 
 router.use(auth);
 
@@ -53,50 +65,62 @@ router.get('/', wrap(async (req, res) => {
 }));
 
 async function validate(input, id) {
-  const name = String(input.name || '').trim();
-  const email = String(input.email || '').trim().toLowerCase();
-  const code = String(input.code || '').trim();
-  if (!name) return 'Vui lòng nhập họ tên';
-  if (!code) return 'Vui lòng nhập mã nhân viên';
-  if (!EMAIL_RE.test(email)) return 'Email không hợp lệ';
-  if (!validPhone(input.phone)) return 'Số điện thoại không hợp lệ (7–15 chữ số)';
-  if (input.start_date && !L.validDate(String(input.start_date))) return 'Ngày vào làm không hợp lệ';
-  if (input.status && !STATUSES.includes(input.status)) return 'Trạng thái không hợp lệ';
-  const [sameEmail, sameCode] = await Promise.all([
-    employeeQuery({ email }),
-    employeeQuery({ codes: code }),
-  ]);
-  if ([...sameEmail, ...sameCode].some((employee) => employee.id !== id)) return 'Mã hoặc email bị trùng';
-  const [departments, positions] = await Promise.all([organization('departments'), organization('positions')]);
-  if (input.department_id && !departments.some((department) => department.id === Number(input.department_id))) {
-    return 'Phòng ban không tồn tại';
+  return validateEmployeeProfile(input, id);
+}
+
+async function createLoginAccount(employee, actor, requestedRole) {
+  try {
+    const role = ['employee', 'manager', 'hr'].includes(requestedRole) ? requestedRole : 'employee';
+    if (role !== 'employee' && actor && actor.role !== 'admin') {
+      const forbidden = new Error('Chỉ Admin được cấp tài khoản vai trò Quản lý hoặc HR');
+      forbidden.statusCode = 403;
+      throw forbidden;
+    }
+    const existing = await userByEmail(employee.email);
+    if (existing) {
+      return {
+        created: false,
+        message: `Email ${employee.email} đã có tài khoản đăng nhập (vai trò ${existing.role}) — không tạo thêm và không thay đổi mật khẩu.`,
+      };
+    }
+    const result = await createIdentityUser({ name: employee.name, email: employee.email, role, send_invite: true });
+    audit(actor, `Cấp tài khoản đăng nhập cho ${employee.code} (${employee.email})${result.invite_sent ? ' — đã gửi email đặt mật khẩu' : ' — chưa gửi được email'}`);
+    return {
+      created: true,
+      user_id: result.id,
+      email_sent: Boolean(result.invite_sent),
+      temporary_password: result.temporaryPassword || null,
+      message: result.invite_sent
+        ? `Đã tạo tài khoản đăng nhập và gửi email đặt mật khẩu tới ${employee.email} (hiệu lực 30 phút).`
+        : `Đã tạo tài khoản đăng nhập nhưng chưa gửi được email đặt mật khẩu (${result.invite_error || 'lỗi gửi mail'}). Hãy đưa mật khẩu tạm cho nhân viên trực tiếp.`,
+    };
+  } catch (error) {
+    if (error && error.statusCode === 403) throw error;
+    console.error(`Không cấp được tài khoản đăng nhập cho ${employee.email}:`, error.message);
+    return {
+      created: false,
+      message: `Không cấp được tài khoản đăng nhập (${error.message || 'lỗi hệ thống'}). Bạn có thể tạo tay ở mục Người dùng.`,
+    };
   }
-  if (input.position_id && !positions.some((position) => position.id === Number(input.position_id))) {
-    return 'Chức danh không tồn tại';
-  }
-  return null;
 }
 
 router.post('/', need('admin', 'hr'), wrap(async (req, res) => {
-  const error = await validate(req.body || {});
+  const input = { ...(req.body || {}) };
+  // Kiểm tra quyền cấp vai trò tài khoản trước khi tạo hồ sơ để tránh tạo hồ sơ thừa.
+  const requestedRole = ['employee', 'manager', 'hr'].includes(input.account_role) ? input.account_role : 'employee';
+  if (requestedRole !== 'employee' && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Chỉ Admin được cấp tài khoản vai trò Quản lý hoặc HR' });
+  }
+  if (!String(input.code || '').trim()) input.code = await nextEmployeeCode();
+  const error = await validate(input);
   if (error) return res.status(400).json({ error });
-  const input = req.body;
-  const result = await callEmployeeService('/internal/v1/employees', {
-    method: 'POST',
-    body: {
-      code: String(input.code).trim(), name: String(input.name).trim(),
-      email: String(input.email).trim().toLowerCase(), phone: String(input.phone || ''),
-      department_id: input.department_id || null, position_id: input.position_id || null,
-      status: input.status || 'Thử việc', start_date: String(input.start_date || ''), remote_work: input.remote_work ? 1 : 0,
-    },
-  });
-  const created = await employeeById(result.id);
-  await recordEmployeeHistory(created, req.user, 'employee', { profile: { old: null, new: {
-    code: created.code, name: created.name, email: created.email, department_id: created.department_id,
-    position_id: created.position_id, status: created.status, start_date: created.start_date,
-  } } });
+  const created = await createEmployeeProfile(input, req.user);
   audit(req.user, `Thêm nhân viên ${created.code}`);
-  res.status(201).json({ id: result.id });
+  let account = null;
+  if (input.create_account === true || input.create_account === 1 || input.create_account === '1' || input.create_account === 'true') {
+    account = await createLoginAccount(created, req.user, requestedRole);
+  }
+  res.status(201).json({ id: created.id, ...(account ? { account } : {}) });
 }));
 
 router.put('/:id', wrap(async (req, res) => {
@@ -126,6 +150,11 @@ router.put('/:id', wrap(async (req, res) => {
       if (oldValue !== newValue) changes[labels[key]] = { old: oldValue, new: newValue };
     });
     await recordEmployeeHistory(current, req.user, 'employee', changes);
+    if (input.status === 'Nghỉ việc' && current.status !== 'Nghỉ việc') await removeFaceProfile(current.id);
+    if (Number(input.position_id || 0) !== Number(current.position_id || 0)) {
+      const updatedEmp = await employeeById(current.id);
+      await autoApplyOnPositionAssign(updatedEmp, current.position_id, req.user);
+    }
   } else if (current.email === req.user.email) {
     const phone = String(req.body.phone || '');
     if (!validPhone(phone)) return res.status(400).json({ error: 'Số điện thoại không hợp lệ (7–15 chữ số)' });
@@ -152,16 +181,38 @@ router.delete('/:id', need('admin', 'hr'), wrap(async (req, res) => {
   if (await hasAttendanceForEmployee(current.id)) {
     return res.status(409).json({ error: 'Nhân viên có dữ liệu chấm công nên không thể xóa. Hãy chuyển trạng thái sang "Nghỉ việc"' });
   }
-  if (payrollData.has_salary || payrollData.has_adjustments) {
+  if (payrollData.has_adjustments) {
     return res.status(409).json({ error: 'Nhân viên có dữ liệu chấm công, nghỉ phép hoặc lương nên không thể xóa. Hãy chuyển trạng thái sang "Nghỉ việc"' });
   }
   if (await hasLeaveOrOvertimeRequests(current.id)) {
     return res.status(409).json({ error: 'Nhân viên có dữ liệu chấm công, nghỉ phép hoặc lương nên không thể xóa. Hãy chuyển trạng thái sang "Nghỉ việc"' });
   }
+  // Lương tự điền lúc tạo nhân viên không chặn xóa; dọn sạch khi chưa có phiếu/ứng/iều chỉnh.
+  if (payrollData.has_salary) {
+    try { await deletePayrollSalary(current.id); }
+    catch (error) { console.error(`Không dọn được thiết lập lương của #${current.id}:`, error.message); }
+  }
+  const deleteAccountToo = req.query.delete_account === '1' || req.query.delete_account === 'true';
   await recordEmployeeHistory(current, req.user, 'employee', { profile: { old: 'Đang làm việc', new: 'Đã xóa hồ sơ' } });
+  await removeFaceProfile(current.id);
   await callEmployeeService(`/internal/v1/employees/${current.id}`, { method: 'DELETE' });
   audit(req.user, `Xóa nhân viên ${current.code}`);
-  res.json({ ok: true });
+  let deletedAccount = false;
+  if (deleteAccountToo) {
+    const linkedUser = await userByEmail(current.email).catch(() => null);
+    // Không bao giờ tự xóa tài khoản đang đăng nhập (tránh tự khóa admin ra ngoài).
+    if (linkedUser && Number(linkedUser.id) !== Number(req.user.id)) {
+      try {
+        const { callIdentityService } = require('../identity-client');
+        await callIdentityService(`/internal/v1/users/${encodeURIComponent(linkedUser.id)}`, { method: 'DELETE' });
+        deletedAccount = true;
+        audit(req.user, `Xóa kèm tài khoản ${linkedUser.email} khi xóa nhân viên ${current.code}`);
+      } catch (error) {
+        console.error(`Không xóa được tài khoản ${current.email}:`, error.message);
+      }
+    }
+  }
+  res.json({ ok: true, deleted_account: deletedAccount });
 }));
 
 router.post('/import', need('admin', 'hr'), wrap(async (req, res) => {

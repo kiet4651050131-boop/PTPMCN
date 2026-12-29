@@ -2,9 +2,10 @@ const router = require('express').Router();
 const { db, audit } = require('../db');
 const { auth, need, wrap } = require('../middleware');
 const L = require('../lib');
-const { summarizeEmployees, manualAttendanceRequests } = require('../attendance-client');
+const { summarizeEmployees, attendanceForEmployees, manualAttendanceRequests } = require('../attendance-client');
 const { approvedOvertimeHours } = require('../leave-client');
 const { payrollPeriods, payrollSalaries } = require('../payroll-client');
+const { configSettings } = require('../config-client');
 
 router.use(auth, need('admin', 'hr'));
 
@@ -12,10 +13,11 @@ router.get('/', wrap(async (req, res) => {
   const month = String(req.query.month || L.curMonth());
   if (!L.validMonth(month)) return res.status(400).json({ error: 'Tháng không hợp lệ (YYYY-MM)' });
   const employees = (await L.employeesInScope(req.user)).filter((employee) => employee.status !== 'Nghỉ việc');
-  const [summaries, overtime, salaries, periods, manualRequests] = await Promise.all([
+  const [summaries, overtime, salaries, periods, attendanceRows, manualRequests, settings] = await Promise.all([
     summarizeEmployees(month, employees), approvedOvertimeHours(month),
     payrollSalaries(employees.map((employee) => employee.id)), payrollPeriods(),
-    manualAttendanceRequests(employees.map((employee) => employee.id)),
+    attendanceForEmployees(employees.map((employee) => employee.id), L.monthRange(month).from, L.monthRange(month).to),
+    manualAttendanceRequests(employees.map((employee) => employee.id)), configSettings(),
   ]);
   const salaryIds = new Set(salaries.map((salary) => Number(salary.employee_id)));
   const byId = new Map(employees.map((employee) => [employee.id, employee]));
@@ -36,6 +38,25 @@ router.get('/', wrap(async (req, res) => {
     if (hours > limit) add('overtime', 'warning', employee, `${employee.code} có ${hours} giờ tăng ca đã duyệt`, { hours, limit });
     if (!salaryIds.has(employee.id)) add('missing_salary', 'critical', employee, `${employee.code} chưa được thiết lập lương`);
   });
+  const emergencyUntil = Date.parse(settings.attendance_emergency_until || '');
+  const emergencyEnded = settings.attendance_mode !== 'emergency' || !Number.isFinite(emergencyUntil) || emergencyUntil <= Date.now();
+  const emergencyRecords = emergencyEnded ? attendanceRows.filter((row) => row.source === 'manual-emergency' && row.review_status !== 'reviewed') : [];
+  if (emergencyRecords.length) {
+    const byEmployee = new Map();
+    emergencyRecords.forEach((row) => {
+      const employee = byId.get(row.employee_id);
+      if (!employee) return;
+      const dates = byEmployee.get(employee.id) || [];
+      dates.push(row.date);
+      byEmployee.set(employee.id, dates);
+    });
+    byEmployee.forEach((dates, employeeId) => {
+      const employee = byId.get(employeeId);
+      add('manual_emergency_review', 'warning', employee,
+        `${employee.code} có ${dates.length} lượt chấm công trong chế độ khẩn cấp cần HR rà soát`,
+        { count: dates.length, dates: dates.slice(0, 31), source: 'manual-emergency' });
+    });
+  }
   const requestCounts = new Map();
   const monthStart = L.monthRange(month).from, monthEnd = L.monthRange(month).to;
   manualRequests.filter((request) => request.date >= monthStart && request.date <= monthEnd).forEach((request) => {

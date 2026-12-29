@@ -300,6 +300,16 @@ export class LeaveService implements OnModuleDestroy {
       GROUP BY employee_id`).all(month, to || null, to || null);
   }
 
+  approvedOvertimeDetail(month: string, to?: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new BadRequestException('Month must use YYYY-MM format');
+    if (to && (!validDate(to) || to.slice(0, 7) !== month)) {
+      throw new BadRequestException('Overtime cutoff date is invalid');
+    }
+    return this.db.prepare(`SELECT employee_id, date, hours FROM overtime_requests
+      WHERE status = 'Đã duyệt' AND substr(date, 1, 7) = ? AND (? IS NULL OR date <= ?)
+      ORDER BY employee_id, date, id`).all(month, to || null, to || null);
+  }
+
   leaveReport(idsValue: string | undefined, from: string, to: string) {
     const ids = parseIds(idsValue);
     if (!ids.length) return [];
@@ -513,6 +523,13 @@ class LeaveController {
     @Query('month') month: string, @Query('to') to?: string) {
     this.authorize(token);
     return this.leave.approvedOvertimeHours(month, to);
+  }
+
+  @Get('/internal/v1/overtime/approved-detail')
+  approvedOvertimeDetail(@Headers('x-internal-service-token') token: string | undefined,
+    @Query('month') month: string, @Query('to') to?: string) {
+    this.authorize(token);
+    return this.leave.approvedOvertimeDetail(month, to);
   }
 
   @Get('/internal/v1/reports')

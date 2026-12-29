@@ -14,4 +14,20 @@ function configSettings() {
   return callConfigService('/internal/v1/settings');
 }
 
-module.exports = { callConfigService, configSettings };
+function officeNetworks() {
+  return callConfigService('/internal/v1/office-networks');
+}
+
+function createOfficeNetwork(input) {
+  return callConfigService('/internal/v1/office-networks', { method: 'POST', body: input });
+}
+
+function updateOfficeNetwork(id, input) {
+  return callConfigService(`/internal/v1/office-networks/${encodeURIComponent(id)}`, { method: 'PUT', body: input });
+}
+
+function deleteOfficeNetwork(id) {
+  return callConfigService(`/internal/v1/office-networks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+module.exports = { callConfigService, configSettings, officeNetworks, createOfficeNetwork, updateOfficeNetwork, deleteOfficeNetwork };

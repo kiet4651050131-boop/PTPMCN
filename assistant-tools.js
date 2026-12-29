@@ -137,10 +137,24 @@ async function getEmployeeSearch(user, args = {}) {
   const query = String(args.query || '').trim().toLowerCase().slice(0, 100);
   if (!query) return { query: '', total: 0, employees: [] };
   const employees = await employeeQuery({}, user);
-  const queryParts = query.split(/\s+/).filter((part) => !['tìm', 'tim', 'tra', 'cứu', 'cuu', 'nhân', 'vien', 'viên', 'người', 'nhânviên'].includes(part));
+  // Ưu tiên nhận diện mã NVxxx / số thứ tự nhân viên để không bị khớp nhầm vào từ hỏi "là ai", "ai", "có".
+  const explicitCode = query.match(/\bnv\s*[-_]?\s*0*(\d+)\b/);
+  const explicitOrdinal = query.match(/nhân\s*viên\s*(?:số\s*|so\s*)?0*(\d+)\b/);
+  const explicitNumber = explicitCode ? Number(explicitCode[1]) : (explicitOrdinal ? Number(explicitOrdinal[1]) : null);
+  const filler = new Set([
+    'tìm', 'tim', 'tra', 'cứu', 'cuu', 'nhân', 'vien', 'viên', 'người', 'nhânviên', 'nhân viên',
+    'là', 'la', 'ai', 'có', 'co', 'mấy', 'may', 'bao', 'nhiêu', 'nhieu', 'cho', 'tôi', 'toi',
+    'mình', 'minh', 'thông', 'thong', 'tin', 'chi', 'tiết', 'tiet', 'hồ', 'ho', 'sơ', 'so', 'số',
+    'và', 'va', 'của', 'cua', 'ở', 'o', 'tại', 'tai', 'phòng', 'phong', 'ban', 'chức', 'chuc',
+    'vụ', 'vu', 'làm', 'lam', 'gì', 'gi', 'khi', 'nào', 'nao', 'được', 'duoc', 'là ai', 'la ai',
+  ]);
+  const queryParts = query.split(/\s+/).filter((part) => part && !filler.has(part));
   const matches = employees.filter((employee) => {
+    const digits = String(employee.code || '').match(/\d+/);
+    if (explicitNumber !== null && (Number(employee.id) === explicitNumber || (digits && Number(digits[0]) === explicitNumber))) return true;
+    if (explicitNumber !== null) return false;
     const haystack = [employee.name, employee.code, employee.email, employee.department, employee.position].join(' ').toLowerCase();
-    return queryParts.length ? queryParts.some((part) => haystack.includes(part)) : haystack.includes(query);
+    return queryParts.length ? queryParts.some((part) => haystack.includes(part)) : false;
   }).slice(0, 20);
   return { query, total: matches.length, employees: matches.map((employee) => ({
     id: employee.id, code: employee.code, name: employee.name, email: employee.email,
@@ -219,6 +233,7 @@ async function getEmployeeHistory(user, args = {}) {
 }
 
 async function getPendingLeaveOverview(user) {
+  requireRole(user, ['admin', 'hr', 'manager'], 'Bạn không có quyền xem đơn nghỉ phép của nhân viên khác');
   const employees = await employeeQuery({}, user);
   const requests = employees.length ? await requestsForEmployees(employees.map((employee) => employee.id)) : [];
   const employeeById = new Map(employees.map((employee) => [Number(employee.id), employee]));

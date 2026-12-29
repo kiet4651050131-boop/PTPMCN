@@ -52,6 +52,41 @@ function upsertAttendance(record) {
   return callAttendanceService('/internal/v1/attendance', { method: 'POST', body: record });
 }
 
+function recordScanEvent(record) {
+  return callAttendanceService('/internal/v1/attendance/scan-event', { method: 'POST', body: record });
+}
+
+function listShifts() {
+  return callAttendanceService('/internal/v1/shifts');
+}
+
+function updateShift(id, patch) {
+  return callAttendanceService(`/internal/v1/shifts/${encodeURIComponent(id)}`, { method: 'PUT', body: patch });
+}
+
+function shiftAssignments(month) {
+  const query = month ? `?month=${encodeURIComponent(month)}` : '';
+  return callAttendanceService(`/internal/v1/shift-assignments${query}`);
+}
+
+function setDefaultShift(employeeId, shiftId) {
+  return callAttendanceService('/internal/v1/shift-assignments/default', {
+    method: 'PUT', body: { employee_id: Number(employeeId), shift_id: Number(shiftId) },
+  });
+}
+
+function setShiftOverride(employeeId, workDate, shiftId) {
+  return callAttendanceService('/internal/v1/shift-assignments/override', {
+    method: 'PUT', body: { employee_id: Number(employeeId), work_date: String(workDate), shift_id: shiftId == null ? null : Number(shiftId) },
+  });
+}
+
+function setBulkShiftOverride(payload) {
+  return callAttendanceService('/internal/v1/shift-assignments/bulk-override', {
+    method: 'PUT', body: payload,
+  });
+}
+
 function deleteAttendance(employeeId, date) {
   const query = new URLSearchParams({ employee_id: String(employeeId), date });
   return callAttendanceService(`/internal/v1/attendance?${query}`, { method: 'DELETE' });
@@ -79,6 +114,12 @@ function decideManualAttendanceRequest(id, decision) {
   return callAttendanceService(`/internal/v1/attendance/manual-requests/${encodeURIComponent(id)}`, { method: 'PUT', body: decision });
 }
 
+function reviewEmergencyAttendance(id, reviewedBy, note) {
+  return callAttendanceService(`/internal/v1/attendance/${encodeURIComponent(id)}/review`, {
+    method: 'PUT', body: { reviewed_by: reviewedBy, note: note || '' },
+  });
+}
+
 module.exports = {
   callAttendanceService,
   summarizeEmployees,
@@ -86,9 +127,17 @@ module.exports = {
   attendanceByDate,
   hasAttendanceForEmployee,
   upsertAttendance,
+  recordScanEvent,
+  listShifts,
+  updateShift,
+  shiftAssignments,
+  setDefaultShift,
+  setShiftOverride,
+  setBulkShiftOverride,
   deleteAttendance,
   importAttendance,
   manualAttendanceRequests,
   createManualAttendanceRequest,
   decideManualAttendanceRequest,
+  reviewEmergencyAttendance,
 };

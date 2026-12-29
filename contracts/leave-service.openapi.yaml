@@ -205,6 +205,16 @@ paths:
         '200': { description: Approved hours aggregated by employee }
         '400': { description: Invalid month }
         '401': { description: Internal service token is missing or invalid }
+  /internal/v1/overtime/approved-detail:
+    get:
+      operationId: getApprovedOvertimeDetail
+      parameters:
+        - { name: month, in: query, required: true, schema: { type: string, pattern: '^\d{4}-(0[1-9]|1[0-2])$' } }
+        - { name: to, in: query, schema: { type: string, format: date }, description: Optional cutoff date in the selected month }
+      responses:
+        '200': { description: Approved overtime rows per employee and date (employee_id, date, hours) }
+        '400': { description: Invalid month }
+        '401': { description: Internal service token is missing or invalid }
   /internal/v1/reports:
     get:
       operationId: getLeaveAndOvertimeReport

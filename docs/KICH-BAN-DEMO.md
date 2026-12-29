@@ -16,11 +16,12 @@ Chạy `npm run seed:demo` khi các service đã chạy. Script có thể chạy
 3. Mở Nghỉ phép/Tăng ca để duyệt đơn mẫu; kiểm tra thông báo sau khi có thay đổi.
 4. Mở Bảng lương, chọn kỳ 2026-10 đã chốt để xem phiếu lương.
 5. Mở Cảnh báo, rà soát thiếu check-out, vắng, đi muộn và tăng ca; đánh dấu cảnh báo đã xử lý.
-6. Đăng nhập bằng tài khoản nhân viên, dùng nút Check-in/Check-out trên trang Chấm công và xác nhận trạng thái trong ngày được cập nhật.
+6. Mở Cấu hình, khai báo CIDR mạng văn phòng, thử chế độ Cảnh báo rồi mới bật Chặn.
+7. Dùng Trợ lý HR hỏi: tổng số nhân viên, phòng ban, đơn chờ duyệt, nhân viên cụ thể, tổng lương và số liệu theo tháng.
 
 ## Lưu ý
 
 - Không dùng mật khẩu demo trong môi trường thật.
 - Nếu chạy seed lại trên dữ liệu đang sử dụng, các bản ghi cùng ID sẽ được cập nhật theo cơ chế migration của từng service.
-- Chấm công trực tiếp bằng nút trên web; không cần cấp quyền camera hoặc cấu hình mạng văn phòng.
+- Khi trình diễn kiosk khuôn mặt, cần cấp quyền camera trên HTTPS hoặc localhost. Hệ thống hiện không có chế độ `?mock=1`; nếu không có camera thì đánh dấu phần camera là chưa kiểm thử, không trình bày như nhận diện AI thật.
 - TÃ i khoáº£n Admin demo: `admin@hrm.local`, máº­t kháº©u `Demo12345!`.

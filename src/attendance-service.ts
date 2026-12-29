@@ -55,10 +55,77 @@ interface AttendanceRow {
   source: string;
   ip: string | null;
   ip_status: string;
+  shift_id?: number | null;
+  ot_hours?: number;
+  worked_minutes?: number | null;
   review_status?: string;
   reviewed_by?: string | null;
   review_note?: string;
   reviewed_at?: string | null;
+}
+
+export interface ShiftRow {
+  id: number;
+  code: string;
+  name: string;
+  start_time: string;
+  end_time: string;
+  ot_end_time: string;
+  early_minutes: number;
+  enabled: number;
+}
+
+function parseHHMM(value: string, allow24 = false): number | null {
+  if (allow24 && value === '24:00') return 1440;
+  if (!validTime(value)) return null;
+  return Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+}
+
+/** Offsets in minutes from work_date 00:00 for start, end and OT cutoff. */
+export function shiftOffsets(shift: Pick<ShiftRow, 'start_time' | 'end_time' | 'ot_end_time'>) {
+  const startOffset = parseHHMM(shift.start_time) ?? 0;
+  const endRaw = parseHHMM(shift.end_time) ?? 0;
+  const endOffset = endRaw <= startOffset ? endRaw + 1440 : endRaw;
+  const dayOffset = Math.floor(endOffset / 1440);
+  const otEndOffset = shift.ot_end_time === '24:00'
+    ? (dayOffset + 1) * 1440
+    : dayOffset * 1440 + (parseHHMM(shift.ot_end_time) ?? 0);
+  return { startOffset, endOffset, otEndOffset };
+}
+
+export function validateShiftTimes(input: { start_time?: string; end_time?: string; ot_end_time?: string; early_minutes?: number }) {
+  const startOffset = parseHHMM(String(input?.start_time || ''));
+  const endRaw = parseHHMM(String(input?.end_time || ''));
+  const otRaw = parseHHMM(String(input?.ot_end_time || ''), true);
+  const early = input?.early_minutes == null ? 120 : Number(input.early_minutes);
+  if (startOffset == null || endRaw == null || otRaw == null) throw new BadRequestException('Giờ ca không hợp lệ (HH:MM)');
+  if (endRaw === startOffset) throw new BadRequestException('Giờ kết ca không được trùng giờ vào ca');
+  if (!Number.isFinite(early) || early < 0 || early > 240) throw new BadRequestException('Biên quét sớm phải từ 0 đến 240 phút');
+  const offsets = shiftOffsets({ start_time: input.start_time!, end_time: input.end_time!, ot_end_time: input.ot_end_time! });
+  if (offsets.otEndOffset < offsets.endOffset || offsets.otEndOffset - offsets.endOffset > 720) {
+    throw new BadRequestException('Giờ kết thúc tăng ca phải nằm sau giờ hết ca và cách không quá 12 giờ');
+  }
+  if (offsets.otEndOffset > startOffset + 1440 - early) {
+    throw new BadRequestException('Khung nhận tăng ca vượt qua mốc mở quét của ca hôm sau');
+  }
+  return true;
+}
+
+/** Parse local 'YYYY-MM-DD HH:MM' into UTC epoch minutes (deterministic, timezone-independent). */
+function epochMinutesLocal(value: string) {
+  const [y, m, d] = value.slice(0, 10).split('-').map(Number);
+  const [hh, mm] = value.slice(11, 16).split(':').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d, hh, mm) / 60000);
+}
+
+function validOccurredAt(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d$/.test(value)) return false;
+  return validDate(value.slice(0, 10));
+}
+
+function addDaysISO(date: string, delta: number) {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
 }
 
 interface ManualAttendanceRequest {
@@ -150,13 +217,14 @@ function hoursBetween(start: string | null, end: string | null) {
   return (endMinutes - startMinutes) / 60;
 }
 
-function summarizeEmployee(
+export function summarizeEmployee(
   employee: EmployeeForSummary,
   month: string,
   settings: Record<string, string>,
   holidayDates: Set<string>,
   attendance: AttendanceRow[],
   approvedLeaves: ApprovedLeave[],
+  shiftsById?: Map<number, ShiftRow>,
 ) {
   const { from, to } = monthRange(month);
   const days = eachDay(from, to);
@@ -181,10 +249,13 @@ function summarizeEmployee(
   const today = new Date();
   const todayString = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const startDate = employee.start_date || '';
-  const summary = { std_days: workdays.length, present: 0, paid_leave: 0, unpaid_leave: 0, absent: 0, late: 0, missing_checkout: 0 };
+  const summary = { std_days: workdays.length, present: 0, paid_leave: 0, unpaid_leave: 0, absent: 0, late: 0, missing_checkout: 0, ot_hours: 0 };
   const detail = days.map((date) => {
     const record = attendanceByDate.get(date) || null;
     const leave = leaveByDate.get(date) || null;
+    const shift = record?.shift_id && shiftsById ? shiftsById.get(Number(record.shift_id)) : undefined;
+    const otHours = record ? Number(record.ot_hours || 0) : 0;
+    summary.ot_hours = round2(summary.ot_hours + otHours);
     const row: Record<string, unknown> = {
       date,
       dow: new Date(`${date}T00:00:00`).getDay(),
@@ -193,11 +264,19 @@ function summarizeEmployee(
       check_in: record ? record.check_in : null,
       check_out: record ? record.check_out : null,
       note: record ? record.note : '',
+      source: record ? record.source : null,
+      shift_id: record?.shift_id ?? null,
+      shift_name: shift ? shift.name : '',
+      ot_hours: otHours,
       leave,
       hours: null,
       status: '',
     };
-    if (record) row.hours = hoursBetween(record.check_in || null, record.check_out || null);
+    if (record) {
+      row.hours = record.worked_minutes != null
+        ? round2(Number(record.worked_minutes) / 60)
+        : hoursBetween(record.check_in || null, record.check_out || null);
+    }
     if (!row.workday) {
       row.status = row.holiday ? 'Ngày lễ' : (record && record.check_in ? 'Làm ngày nghỉ' : 'Nghỉ cuối tuần');
       return row;
@@ -217,14 +296,22 @@ function summarizeEmployee(
     }
     const leaveFraction = leave ? leave.frac : 0;
     const present = Math.min(credit, 1 - leaveFraction);
+    row.credited_days = round2(present + (leave && leave.paid ? leaveFraction : 0));
     summary.present += present;
     if (leave) {
       if (leave.paid) summary.paid_leave += leaveFraction;
       else summary.unpaid_leave += leaveFraction;
     }
-    if (record && record.check_in && present > 0 && record.check_in > settings.work_start) {
-      summary.late++;
-      row.late = true;
+    const lateAfter = shift ? shift.start_time : settings.work_start;
+    const graceMinutes = Math.max(0, Math.min(30, Number(settings.late_grace_minutes ?? 2) || 0));
+    const [lateHour, lateMinute] = String(lateAfter || '00:00').split(':').map(Number);
+    const lateCutoff = (Number(lateHour) || 0) * 60 + (Number(lateMinute) || 0) + graceMinutes;
+    if (record && record.check_in && present > 0 && validTime(record.check_in)) {
+      const [inHour, inMinute] = record.check_in.split(':').map(Number);
+      if (inHour * 60 + inMinute > lateCutoff) {
+        summary.late++;
+        row.late = true;
+      }
     }
     if (date < todayString) summary.absent += Math.max(0, 1 - present - leaveFraction);
     if (date > todayString && !leave && !record) row.status = '';
@@ -283,6 +370,38 @@ export class AttendanceService implements OnModuleDestroy {
       );
       CREATE INDEX IF NOT EXISTS idx_manual_att_req_status ON attendance_manual_requests(status, created_at);
       CREATE UNIQUE INDEX IF NOT EXISTS uq_manual_att_pending ON attendance_manual_requests(employee_id, date) WHERE status = 'pending';
+      CREATE TABLE IF NOT EXISTS attendance_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        time TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'kiosk',
+        ip TEXT,
+        ip_status TEXT NOT NULL DEFAULT 'unchecked',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        outside_shift INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_att_events_employee_date ON attendance_events(employee_id, date);
+      CREATE TABLE IF NOT EXISTS shifts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        ot_end_time TEXT NOT NULL,
+        early_minutes INTEGER NOT NULL DEFAULT 120,
+        enabled INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE TABLE IF NOT EXISTS employee_default_shifts (
+        employee_id INTEGER PRIMARY KEY,
+        shift_id INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS employee_shift_overrides (
+        employee_id INTEGER NOT NULL,
+        work_date TEXT NOT NULL,
+        shift_id INTEGER NOT NULL,
+        PRIMARY KEY (employee_id, work_date)
+      );
     `);
     try { this.db.exec("ALTER TABLE attendances ADD COLUMN ip TEXT"); } catch { /* already exists */ }
     try { this.db.exec("ALTER TABLE attendances ADD COLUMN ip_status TEXT NOT NULL DEFAULT 'unchecked'"); } catch { /* already exists */ }
@@ -290,6 +409,69 @@ export class AttendanceService implements OnModuleDestroy {
     try { this.db.exec("ALTER TABLE attendances ADD COLUMN reviewed_by TEXT"); } catch { /* already exists */ }
     try { this.db.exec("ALTER TABLE attendances ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"); } catch { /* already exists */ }
     try { this.db.exec("ALTER TABLE attendances ADD COLUMN reviewed_at TEXT"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendances ADD COLUMN shift_id INTEGER"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendances ADD COLUMN ot_hours REAL NOT NULL DEFAULT 0"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendances ADD COLUMN worked_minutes INTEGER"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendance_events ADD COLUMN occurred_at TEXT"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendance_events ADD COLUMN work_date TEXT"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendance_events ADD COLUMN shift_id INTEGER"); } catch { /* already exists */ }
+    try { this.db.exec("ALTER TABLE attendance_events ADD COLUMN outside_shift INTEGER NOT NULL DEFAULT 0"); } catch { /* already exists */ }
+    this.db.exec("UPDATE attendance_events SET occurred_at = date || ' ' || time WHERE occurred_at IS NULL");
+    this.db.exec('UPDATE attendance_events SET work_date = date WHERE work_date IS NULL');
+    this.db.exec(`INSERT OR IGNORE INTO shifts(code, name, start_time, end_time, ot_end_time, early_minutes)
+      VALUES ('HC', 'Hành chính', '08:00', '17:00', '24:00', 120), ('DEM', 'Ca đêm', '19:00', '05:00', '08:00', 120)`);
+    this.backfillKioskEvents();
+  }
+
+  /**
+   * Seed attendance_events from legacy kiosk attendances that were created before
+   * the event log existed. Idempotent: keyed on (employee_id, date, time).
+   * Without this, the next scan on an existing kiosk day would recompute
+   * check_in/check_out from only the newly inserted events and lose the old pair.
+   */
+  private backfillKioskEvents() {
+    const legacy = this.db.prepare(
+      `SELECT employee_id, date, check_in, check_out, ip, ip_status
+       FROM attendances
+       WHERE source = 'kiosk' AND (check_in IS NOT NULL OR check_out IS NOT NULL)`,
+    ).all() as Array<{
+      employee_id: number; date: string; check_in: string | null; check_out: string | null;
+      ip: string | null; ip_status: string;
+    }>;
+    if (!legacy.length) return;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let added = 0;
+      for (const row of legacy) added += this.seedEventsForRow(row);
+      this.db.exec('COMMIT');
+      if (added) console.log(`[AttendanceService] Backfilled ${added} kiosk scan event(s) from legacy attendances`);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Insert missing events for one kiosk attendance row's check_in/check_out pair. */
+  private seedEventsForRow(row: {
+    employee_id: number; date: string; check_in: string | null; check_out: string | null;
+    ip: string | null; ip_status: string;
+  }) {
+    const hasEvent = this.db.prepare(
+      'SELECT 1 FROM attendance_events WHERE employee_id = ? AND date = ? AND time = ? LIMIT 1',
+    );
+    const insert = this.db.prepare(
+      `INSERT INTO attendance_events(employee_id, date, time, source, ip, ip_status, occurred_at, work_date)
+       VALUES (?, ?, ?, 'kiosk', ?, ?, ?, ?)`,
+    );
+    let added = 0;
+    const times = [...new Set([row.check_in, row.check_out].filter((time): time is string => Boolean(time)))];
+    for (const time of times) {
+      if (!validTime(time) || hasEvent.get(row.employee_id, row.date, time)) continue;
+      insert.run(row.employee_id, row.date, time, row.ip, row.ip_status, `${row.date} ${time}`, row.date);
+      added++;
+    }
+    return added;
   }
 
   onModuleDestroy() {
@@ -385,13 +567,230 @@ export class AttendanceService implements OnModuleDestroy {
 
   upsertAttendance(input: AttendanceInput) {
     const record = this.validateAttendance(input);
+    const reviewStatus = input.source === 'manual-emergency' ? 'pending' : 'not_required';
     this.db.prepare(`INSERT INTO attendances(employee_id, date, check_in, check_out, note, source, ip, ip_status, review_status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'not_required')
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(employee_id, date) DO UPDATE SET check_in = excluded.check_in,
         check_out = excluded.check_out, note = excluded.note, source = excluded.source,
-        ip = excluded.ip, ip_status = excluded.ip_status`)
-      .run(record.employee_id, record.date, record.check_in, record.check_out, record.note, record.source, record.ip, record.ip_status);
+        ip = excluded.ip, ip_status = excluded.ip_status,
+        review_status = CASE WHEN excluded.source = 'manual-emergency' THEN 'pending' ELSE attendances.review_status END`)
+      .run(record.employee_id, record.date, record.check_in, record.check_out, record.note, record.source, record.ip, record.ip_status, reviewStatus);
     return { ok: true, attendance: this.getAttendance(record.employee_id, record.date) };
+  }
+
+  private shiftForWorkDate(employeeId: number, workDate: string): ShiftRow | undefined {
+    const override = this.db.prepare(
+      'SELECT s.* FROM employee_shift_overrides o JOIN shifts s ON s.id = o.shift_id WHERE o.employee_id = ? AND o.work_date = ?',
+    ).get(employeeId, workDate) as ShiftRow | undefined;
+    if (override) return Number(override.enabled) === 1 ? override : undefined;
+    const def = this.db.prepare(
+      'SELECT s.* FROM employee_default_shifts d JOIN shifts s ON s.id = d.shift_id WHERE d.employee_id = ?',
+    ).get(employeeId) as ShiftRow | undefined;
+    if (def) return Number(def.enabled) === 1 ? def : undefined;
+    return this.db.prepare("SELECT * FROM shifts WHERE code = 'HC' AND enabled = 1").get() as unknown as ShiftRow | undefined;
+  }
+
+  /** Find the shift window containing a scan timestamp; yesterday's shift covers post-midnight scans. */
+  private matchShiftForTimestamp(employeeId: number, occurredAt: string) {
+    const calendarDate = occurredAt.slice(0, 10);
+    const occAbs = epochMinutesLocal(occurredAt);
+    const matches: Array<{ shift: ShiftRow; workDate: string; isOverride: number; dist: number }> = [];
+    for (const workDate of [calendarDate, addDaysISO(calendarDate, -1)]) {
+      const isOverride = this.db.prepare(
+        'SELECT 1 FROM employee_shift_overrides WHERE employee_id = ? AND work_date = ?',
+      ).get(employeeId, workDate) ? 1 : 0;
+      const shift = this.shiftForWorkDate(employeeId, workDate);
+      if (!shift) continue;
+      const { startOffset, otEndOffset } = shiftOffsets(shift);
+      const dayStartAbs = epochMinutesLocal(`${workDate} 00:00`);
+      const windowStart = dayStartAbs + startOffset - Math.max(0, Number(shift.early_minutes) || 0);
+      const windowEnd = dayStartAbs + otEndOffset;
+      if (occAbs >= windowStart && occAbs <= windowEnd) {
+        matches.push({ shift, workDate, isOverride, dist: Math.abs(occAbs - (dayStartAbs + startOffset)) });
+      }
+    }
+    matches.sort((a, b) => (b.isOverride - a.isOverride) || (a.dist - b.dist));
+    return matches[0] || null;
+  }
+
+  recordScanEvent(input: {
+    employee_id: number; date: string; time: string; occurred_at?: string;
+    source?: string; ip?: string | null; ip_status?: string; ot_min_minutes?: number;
+  }) {
+    const employeeId = positiveId(input?.employee_id);
+    const occurredAt = input?.occurred_at ? String(input.occurred_at) : `${String(input?.date || '')} ${String(input?.time || '')}`;
+    const source = String(input?.source || 'kiosk');
+    const ip = input?.ip == null ? null : String(input.ip).slice(0, 80);
+    const ipStatus = String(input?.ip_status || 'unchecked');
+    if (!validOccurredAt(occurredAt)) throw new BadRequestException('Attendance timestamp is invalid');
+    if (!['in_office', 'outside', 'exempt', 'unchecked'].includes(ipStatus)) throw new BadRequestException('Attendance IP status is invalid');
+    const date = occurredAt.slice(0, 10);
+    const time = occurredAt.slice(11, 16);
+    const otMinMinutes = Number.isFinite(Number(input?.ot_min_minutes)) ? Math.max(0, Number(input?.ot_min_minutes)) : 30;
+
+    const match = this.matchShiftForTimestamp(employeeId, occurredAt);
+    if (!match) {
+      // Ngoài khung ca: kiosk chạy xuyên suốt nên vẫn ghi vết lượt quét vào attendance_events,
+      // nhưng KHÔNG đụng vào bảng attendances -> không tính công, không tính OT, không ảnh hưởng lương.
+      this.db.prepare(`INSERT INTO attendance_events(employee_id, date, time, source, ip, ip_status, occurred_at, work_date, shift_id, outside_shift)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)`)
+        .run(employeeId, date, time, source, ip, ipStatus, occurredAt, date);
+      const existing = this.db.prepare('SELECT * FROM attendances WHERE employee_id = ? AND date = ?')
+        .get(employeeId, date) as AttendanceRow | undefined;
+      const outsideMessage = `Đã ghi nhận lượt quét ${time} ngoài khung ca (chỉ lưu vết, không tính công).`;
+      return {
+        ok: true, outside_shift: true, event_only: true, code: 'SCAN_OUTSIDE_SHIFT', message: outsideMessage,
+        attendance: existing || null, scans: 1,
+        ot_hours: Number(existing?.ot_hours || 0), shift: null, time,
+      };
+    }
+
+    const workDate = match.workDate;
+    this.db.prepare(`INSERT INTO attendance_events(employee_id, date, time, source, ip, ip_status, occurred_at, work_date, shift_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(employeeId, occurredAt.slice(0, 10), occurredAt.slice(11, 16), source, ip, ipStatus, occurredAt, workDate, match.shift.id);
+
+    const existing = this.db.prepare('SELECT * FROM attendances WHERE employee_id = ? AND date = ?')
+      .get(employeeId, workDate) as AttendanceRow | undefined;
+    // Seed legacy kiosk rows not yet migrated to shift-bound events so their hours survive.
+    if (existing && existing.source === 'kiosk' && existing.shift_id == null) this.seedEventsForRow(existing);
+
+    const rows = this.db.prepare(
+      `SELECT occurred_at, ip, ip_status FROM attendance_events
+       WHERE employee_id = ? AND work_date = ? AND (shift_id = ? OR shift_id IS NULL)
+         AND COALESCE(outside_shift, 0) = 0
+       ORDER BY occurred_at, id`,
+    ).all(employeeId, workDate, match.shift.id) as Array<{ occurred_at: string; ip: string | null; ip_status: string }>;
+
+    if (existing && existing.source !== 'kiosk') {
+      return { ok: true, attendance: existing, event_only: true, scans: rows.length, ot_hours: Number(existing.ot_hours || 0), shift: match.shift };
+    }
+
+    const first = rows[0].occurred_at;
+    const lastRow = rows[rows.length - 1];
+    const last = lastRow.occurred_at;
+    const checkIn = first.slice(11, 16);
+    const checkOut = rows.length > 1 ? last.slice(11, 16) : null;
+    const workedMinutes = checkOut ? Math.max(0, Math.round(epochMinutesLocal(last) - epochMinutesLocal(first))) : null;
+
+    const { endOffset, otEndOffset } = shiftOffsets(match.shift);
+    const dayStartAbs = epochMinutesLocal(`${workDate} 00:00`);
+    const lastAbs = epochMinutesLocal(last);
+    const otRaw = checkOut ? Math.max(0, Math.min(lastAbs, dayStartAbs + otEndOffset) - (dayStartAbs + endOffset)) : 0;
+    const otMinutes = otRaw > 0 && otRaw >= otMinMinutes ? Math.floor(otRaw / 30) * 30 : 0;
+    const otHours = otMinutes / 60;
+
+    this.db.prepare(`INSERT INTO attendances(employee_id, date, check_in, check_out, note, source, ip, ip_status, review_status, shift_id, ot_hours, worked_minutes)
+      VALUES (?, ?, ?, ?, '', 'kiosk', ?, ?, 'not_required', ?, ?, ?)
+      ON CONFLICT(employee_id, date) DO UPDATE SET check_in = excluded.check_in,
+        check_out = excluded.check_out, source = 'kiosk', ip = excluded.ip,
+        ip_status = excluded.ip_status, shift_id = excluded.shift_id,
+        ot_hours = excluded.ot_hours, worked_minutes = excluded.worked_minutes`)
+      .run(employeeId, workDate, checkIn, checkOut, lastRow.ip, lastRow.ip_status, match.shift.id, otHours, workedMinutes);
+    return { ok: true, attendance: this.getAttendance(employeeId, workDate), scans: rows.length, ot_hours: otHours, shift: match.shift };
+  }
+
+  listShifts(): ShiftRow[] {
+    return this.db.prepare('SELECT * FROM shifts ORDER BY id').all() as unknown as ShiftRow[];
+  }
+
+  updateShift(id: number, input: { name?: string; start_time?: string; end_time?: string; ot_end_time?: string; early_minutes?: number; enabled?: number | boolean }) {
+    const current = this.db.prepare('SELECT * FROM shifts WHERE id = ?').get(positiveId(id)) as ShiftRow | undefined;
+    if (!current) throw new BadRequestException('Shift not found');
+    const next = {
+      name: String(input?.name ?? current.name).trim().slice(0, 80) || current.name,
+      start_time: String(input?.start_time ?? current.start_time),
+      end_time: String(input?.end_time ?? current.end_time),
+      ot_end_time: String(input?.ot_end_time ?? current.ot_end_time),
+      early_minutes: input?.early_minutes != null ? Number(input.early_minutes) : Number(current.early_minutes),
+    };
+    validateShiftTimes(next);
+    const enabled = input?.enabled == null ? Number(current.enabled) : (input.enabled ? 1 : 0);
+    this.db.prepare(`UPDATE shifts SET name = ?, start_time = ?, end_time = ?, ot_end_time = ?, early_minutes = ?, enabled = ? WHERE id = ?`)
+      .run(next.name, next.start_time, next.end_time, next.ot_end_time, next.early_minutes, enabled, current.id);
+    return this.db.prepare('SELECT * FROM shifts WHERE id = ?').get(current.id) as unknown as ShiftRow;
+  }
+
+  shiftAssignments(month?: string) {
+    const defaults = this.db.prepare('SELECT employee_id, shift_id FROM employee_default_shifts ORDER BY employee_id')
+      .all() as Array<{ employee_id: number; shift_id: number }>;
+    let overridesSql = 'SELECT employee_id, work_date, shift_id FROM employee_shift_overrides';
+    const args: string[] = [];
+    if (month) { overridesSql += ' WHERE substr(work_date, 1, 7) = ?'; args.push(month); }
+    const overrides = this.db.prepare(`${overridesSql} ORDER BY work_date, employee_id`).all(...args);
+    return { defaults, overrides };
+  }
+
+  setDefaultShift(employeeId: number, shiftId: number) {
+    const eid = positiveId(employeeId);
+    const sid = positiveId(shiftId);
+    if (!this.db.prepare('SELECT 1 FROM shifts WHERE id = ?').get(sid)) throw new BadRequestException('Shift not found');
+    this.db.prepare(`INSERT INTO employee_default_shifts(employee_id, shift_id) VALUES (?, ?)
+      ON CONFLICT(employee_id) DO UPDATE SET shift_id = excluded.shift_id`).run(eid, sid);
+    return { ok: true, employee_id: eid, shift_id: sid };
+  }
+
+  setShiftOverride(employeeId: number, workDate: string, shiftId?: number | null) {
+    const eid = positiveId(employeeId);
+    if (!validDate(workDate)) throw new BadRequestException('Work date is invalid');
+    if (shiftId == null) {
+      this.db.prepare('DELETE FROM employee_shift_overrides WHERE employee_id = ? AND work_date = ?').run(eid, workDate);
+      return { ok: true, removed: true };
+    }
+    const sid = positiveId(shiftId);
+    if (!this.db.prepare('SELECT 1 FROM shifts WHERE id = ?').get(sid)) throw new BadRequestException('Shift not found');
+    this.db.prepare(`INSERT INTO employee_shift_overrides(employee_id, work_date, shift_id) VALUES (?, ?, ?)
+      ON CONFLICT(employee_id, work_date) DO UPDATE SET shift_id = excluded.shift_id`).run(eid, workDate, sid);
+    return { ok: true, employee_id: eid, work_date: workDate, shift_id: sid };
+  }
+
+  setBulkShiftOverride(input: {
+    employee_ids: number[];
+    from_date: string;
+    to_date: string;
+    shift_id?: number | null;
+  }) {
+    const ids = Array.isArray(input?.employee_ids)
+      ? [...new Set(input.employee_ids.map((v) => positiveId(v)))]
+      : [];
+    if (!ids.length) throw new BadRequestException('Employee list is empty');
+    const from = String(input?.from_date || '');
+    const to = String(input?.to_date || '');
+    if (!validDate(from) || !validDate(to) || from > to) throw new BadRequestException('Date range is invalid');
+    const dates: string[] = [];
+    for (let date = from; date <= to; date = addDaysISO(date, 1)) dates.push(date);
+    if (dates.length > 366) throw new BadRequestException('Date range is too long');
+    const shiftId = input?.shift_id == null ? null : positiveId(input.shift_id);
+    if (shiftId != null && !this.db.prepare('SELECT 1 FROM shifts WHERE id = ?').get(shiftId)) {
+      throw new BadRequestException('Shift not found');
+    }
+    const insert = this.db.prepare(`INSERT INTO employee_shift_overrides(employee_id, work_date, shift_id) VALUES (?, ?, ?)
+      ON CONFLICT(employee_id, work_date) DO UPDATE SET shift_id = excluded.shift_id`);
+    const remove = this.db.prepare('DELETE FROM employee_shift_overrides WHERE employee_id = ? AND work_date = ?');
+    let updated = 0;
+    this.db.exec('BEGIN');
+    try {
+      for (const employeeId of ids) {
+        for (const date of dates) {
+          if (shiftId == null) remove.run(employeeId, date);
+          else insert.run(employeeId, date, shiftId);
+          updated += 1;
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    return { ok: true, employee_count: ids.length, day_count: dates.length, updated, shift_id: shiftId };
+  }
+
+  reviewEmergencyAttendance(id: number, reviewedBy: string, note: string) {
+    const row = this.db.prepare('SELECT * FROM attendances WHERE id = ? AND source = ?').get(id, 'manual-emergency') as AttendanceRow | undefined;
+    if (!row) return undefined;
+    this.db.prepare(`UPDATE attendances SET review_status = 'reviewed', reviewed_by = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .run(String(reviewedBy || '').slice(0, 200), String(note || '').slice(0, 300), id);
+    return this.getAttendance(row.employee_id, row.date);
   }
 
   deleteAttendance(employeeId: number, date: string) {
@@ -482,6 +881,7 @@ export class AttendanceService implements OnModuleDestroy {
       records.push(row);
       attendanceByEmployee.set(row.employee_id, records);
     });
+    const shiftsById = new Map(this.listShifts().map((shift) => [shift.id, shift]));
     return normalized.map((employee) => ({
       employee_id: employee.id,
       ...summarizeEmployee(
@@ -491,6 +891,7 @@ export class AttendanceService implements OnModuleDestroy {
         holidayDates,
         attendanceByEmployee.get(employee.id) || [],
         approvedLeaves,
+        shiftsById,
       ),
     }));
   }
@@ -537,7 +938,7 @@ export class AttendanceService implements OnModuleDestroy {
     }
     if (checkOut && !checkIn) throw new BadRequestException('Check-out requires check-in');
     if (checkIn && checkOut && checkOut < checkIn) throw new BadRequestException('Check-out must be later than check-in');
-    if (!['web', 'manual', 'manual-request', 'import'].includes(source)) throw new BadRequestException('Attendance source is invalid');
+    if (!['web', 'manual', 'manual-emergency', 'manual-request', 'import', 'kiosk', 'face'].includes(source)) throw new BadRequestException('Attendance source is invalid');
     if (!['in_office', 'outside', 'exempt', 'unchecked'].includes(ipStatus)) throw new BadRequestException('Attendance IP status is invalid');
     return {
       employee_id: employeeId,
@@ -598,6 +999,54 @@ class AttendanceController {
     return this.attendance.upsertAttendance(body);
   }
 
+  @Post('/internal/v1/attendance/scan-event')
+  recordScanEvent(@Headers('x-internal-service-token') token: string | undefined, @Body() body: {
+    employee_id: number; date: string; time: string; occurred_at?: string;
+    source?: string; ip?: string | null; ip_status?: string; ot_min_minutes?: number;
+  }) {
+    this.authorize(token);
+    return this.attendance.recordScanEvent(body);
+  }
+
+  @Get('/internal/v1/shifts')
+  listShifts(@Headers('x-internal-service-token') token: string | undefined) {
+    this.authorize(token);
+    return this.attendance.listShifts();
+  }
+
+  @Put('/internal/v1/shifts/:id')
+  updateShift(@Headers('x-internal-service-token') token: string | undefined, @Param('id') id: string, @Body() body: {
+    name?: string; start_time?: string; end_time?: string; ot_end_time?: string; early_minutes?: number; enabled?: boolean | number;
+  }) {
+    this.authorize(token);
+    return this.attendance.updateShift(positiveId(id), body || {});
+  }
+
+  @Get('/internal/v1/shift-assignments')
+  shiftAssignments(@Headers('x-internal-service-token') token: string | undefined, @Query('month') month?: string) {
+    this.authorize(token);
+    if (month && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new BadRequestException('Month must use YYYY-MM format');
+    return this.attendance.shiftAssignments(month);
+  }
+
+  @Put('/internal/v1/shift-assignments/default')
+  setDefaultShift(@Headers('x-internal-service-token') token: string | undefined, @Body() body: { employee_id: number; shift_id: number }) {
+    this.authorize(token);
+    return this.attendance.setDefaultShift(body?.employee_id, body?.shift_id);
+  }
+
+  @Put('/internal/v1/shift-assignments/override')
+  setShiftOverride(@Headers('x-internal-service-token') token: string | undefined, @Body() body: { employee_id: number; work_date: string; shift_id?: number | null }) {
+    this.authorize(token);
+    return this.attendance.setShiftOverride(body?.employee_id, String(body?.work_date || ''), body?.shift_id);
+  }
+
+  @Put('/internal/v1/shift-assignments/bulk-override')
+  setBulkShiftOverride(@Headers('x-internal-service-token') token: string | undefined, @Body() body: { employee_ids: number[]; from_date: string; to_date: string; shift_id?: number | null }) {
+    this.authorize(token);
+    return this.attendance.setBulkShiftOverride(body);
+  }
+
   @Get('/internal/v1/attendance/manual-requests')
   listManualRequests(@Headers('x-internal-service-token') token: string | undefined, @Query('employee_ids') employeeIds?: string, @Query('status') status?: string) {
     this.authorize(token);
@@ -617,6 +1066,12 @@ class AttendanceController {
     const numericId = positiveId(id);
     if (!['approved', 'rejected'].includes(body?.status)) throw new BadRequestException('Request decision is invalid');
     return this.attendance.decideManualRequest(numericId, body.status, String(body.decided_by || '').slice(0, 200), String(body.note || '')) || null;
+  }
+
+  @Put('/internal/v1/attendance/:id/review')
+  reviewEmergencyAttendance(@Headers('x-internal-service-token') token: string | undefined, @Param('id') id: string, @Body() body: { reviewed_by: string; note?: string }) {
+    this.authorize(token);
+    return this.attendance.reviewEmergencyAttendance(positiveId(id), String(body?.reviewed_by || ''), String(body?.note || '')) || null;
   }
 
   @Delete('/internal/v1/attendance')

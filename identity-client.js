@@ -4,12 +4,11 @@ function callIdentityService(path, options = {}) {
   return callService(path, {
     ...options,
     baseUrl: process.env.IDENTITY_SERVICE_URL || 'http://127.0.0.1:3001',
-    timeoutEnv: 'IDENTITY_SERVICE_TIMEOUT_MS',
+    timeoutEnv: options.timeoutEnv || 'IDENTITY_SERVICE_TIMEOUT_MS',
     serviceName: 'Identity Service',
     passThrough4xx: true,
     passThrough401: path === '/internal/v1/auth/login'
-      || path === '/internal/v1/auth/2fa/verify'
-      || path === '/internal/v1/auth/2fa/account-verification',
+      || path === '/internal/v1/auth/2fa/verify',
   });
 }
 
@@ -34,4 +33,8 @@ async function userByEmail(email) {
   return users[0] || null;
 }
 
-module.exports = { callIdentityService, usersByRoles, usersByEmails, userByEmail };
+function createIdentityUser(input) {
+  return callIdentityService('/internal/v1/users', { method: 'POST', body: input });
+}
+
+module.exports = { callIdentityService, usersByRoles, usersByEmails, userByEmail, createIdentityUser };

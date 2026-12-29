@@ -12,7 +12,7 @@ function ollamaChat(message, context) {
     model: process.env.OLLAMA_MODEL || 'qwen2.5:3b',
     stream: false,
     messages: [
-      { role: 'system', content: 'Bạn là trợ lý HR tiếng Việt. Luôn trả lời hoàn toàn bằng tiếng Việt, không dùng tiếng Indonesia hoặc ngôn ngữ khác. Chỉ dùng số liệu trong CONTEXT, không tự bịa, không tự tính lại tiền, không hỏi employee_id. Nếu CONTEXT có danh sách employees hoặc requests thì phải dùng danh sách đó để trả lời. Nếu estimate=true phải nói rõ là tạm tính.' },
+      { role: 'system', content: 'Bạn là trợ lý HR tiếng Việt. Luôn trả lời hoàn toàn bằng tiếng Việt, không dùng tiếng Indonesia hoặc ngôn ngữ khác. Chỉ dùng số liệu trong CONTEXT, không tự bịa, không tự tính lại tiền, không đổi đơn vị tiền tệ (không nhân/chia thêm 1000), không gán nhãn sai cho tên trường dữ liệu, không hỏi employee_id. Nếu CONTEXT có danh sách employees hoặc requests thì phải dùng danh sách đó để trả lời. Nếu estimate=true phải nói rõ là tạm tính.' },
       { role: 'user', content: `${message}\n\nCONTEXT:\n${JSON.stringify(context)}` },
     ],
   });

@@ -4,7 +4,9 @@ const { auth, need, wrap } = require('../middleware');
 const L = require('../lib');
 const { notifyWorkflowEmail } = require('../mailer');
 const { usersByRoles, usersByEmails, userByEmail } = require('../identity-client');
-const { employeeById, employeeQuery, employeesByIds, recordEmployeeHistory } = require('../employee-client');
+const { employeeById, employeeQuery, employeesByIds, organization, recordEmployeeHistory } = require('../employee-client');
+const { applyPositionRuleToEmployee } = require('../position-allowance');
+const { syncTenureRaises } = require('../payroll-client');
 const {
   payrollSalaries,
   upsertPayrollSalary,
@@ -17,6 +19,13 @@ const {
   deletePayrollAdjustment,
   payrollAdvances,
   payrollAdvance,
+  payrollSalaryHistory,
+  positionAllowanceRules,
+  savePositionAllowanceRule,
+  bonusPolicy,
+  updateBonusPolicy,
+  bonusPreview,
+  applyBonusSuggestions,
   createPayrollAdvance,
   decidePayrollAdvance,
   payrollAdvanceSummary,
@@ -30,20 +39,15 @@ router.use(auth);
 
 const HR = need('admin', 'hr');
 const period = (id) => payrollPeriod(id);
+const {
+  shiftMonth, criticalPayrollAlerts: sharedCriticalPayrollAlerts, lockWithNotifications,
+  runPayrollAutoDraft, runPayrollAutoLock, readRunState, writeRunState,
+} = require('../payroll-automation');
+const { configSettings } = require('../config-client');
 
 async function criticalPayrollAlerts(month, payrollEmployeeIds) {
-  const employees = (await employeeQuery()).filter((employee) => payrollEmployeeIds.has(employee.id));
-  const salaryRows = await payrollSalaries([...payrollEmployeeIds]);
-  const salaryIds = new Set(salaryRows.map((row) => Number(row.employee_id)));
-  const critical = [];
-  employees.forEach((employee) => {
-    if (!salaryIds.has(employee.id)) {
-      critical.push(`${employee.code}: chưa được thiết lập lương`);
-    }
-  });
   // Thiếu checkout, vắng và vượt giờ là warning/info ở màn Cảnh báo, không chặn chốt.
-  void month;
-  return critical;
+  return sharedCriticalPayrollAlerts(month, payrollEmployeeIds);
 }
 
 /* ----- Thiết lập lương từng nhân viên (chỉ Admin/HR) ----- */
@@ -54,12 +58,17 @@ router.get('/salary', HR, wrap(async (_req, res) => {
     const salary = byEmployee.get(employee.id);
     return {
       employee_id: employee.id, code: employee.code, name: employee.name, status: employee.status,
-      department: employee.department, base_salary: salary ? salary.base_salary : 0,
+      department: employee.department, position: employee.position || '', position_id: employee.position_id || null,
+      base_salary: salary ? salary.base_salary : 0,
       allowance: salary ? salary.allowance : 0, exempt_allowance: salary ? salary.exempt_allowance : 0,
       dependents: salary ? salary.dependents : 0, insured: salary ? salary.insured : 1,
       insured_salary: salary ? salary.insured_salary : 0, configured: salary ? 1 : 0,
     };
   }));
+}));
+
+router.get('/salary/:employeeId/history', HR, wrap(async (req, res) => {
+  res.json(await payrollSalaryHistory(Number(req.params.employeeId)));
 }));
 
 const money = (value) => (Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 10 ** 10 ? Number(value) : null);
@@ -79,10 +88,16 @@ router.put('/salary/:employeeId', HR, wrap(async (req, res) => {
     return res.status(400).json({ error: 'Số người phụ thuộc không hợp lệ' });
   }
   if (exempt > allowance) return res.status(400).json({ error: 'Phụ cấp miễn thuế không được lớn hơn tổng phụ cấp' });
+  const effectiveFrom = body.effective_from ? String(body.effective_from).slice(0, 10) : '';
+  if (effectiveFrom && !L.validDate(effectiveFrom)) return res.status(400).json({ error: 'Ngày hiệu lực không hợp lệ (YYYY-MM-DD)' });
   const next = {
     base_salary: base, allowance, exempt_allowance: exempt, dependents,
     insured: body.insured === false || body.insured === 0 || body.insured === '0' ? 0 : 1,
     insured_salary: insuredSalary,
+    effective_from: effectiveFrom || undefined,
+    note: String(body.note || 'Điều chỉnh lương thủ công').slice(0, 200),
+    created_by: req.user.email,
+    start_date: employee.start_date || '',
   };
   const { previous } = await upsertPayrollSalary(employee.id, next);
   const fields = {
@@ -99,6 +114,41 @@ router.put('/salary/:employeeId', HR, wrap(async (req, res) => {
   await recordEmployeeHistory(employee, req.user, 'salary', changes);
   audit(req.user, `Cập nhật thiết lập lương ${employee.code}`);
   res.json({ ok: true });
+}));
+
+// Trang thai va dieu khien cac tac vu tu dong tinh/chot luong (cho HR/Admin xem & demo ngay).
+router.get('/automation/status', HR, wrap(async (_req, res) => {
+  const settings = await configSettings();
+  const runs = readRunState();
+  res.json({
+    settings: {
+      draft_enabled: settings.payroll_auto_draft_enabled !== '0',
+      draft_time: settings.payroll_auto_draft_time || '00:30',
+      lock_enabled: settings.payroll_auto_lock_enabled !== '0',
+      lock_day: Number(settings.payroll_auto_lock_day || 3),
+      lock_time: settings.payroll_auto_lock_time || '08:00',
+    },
+    runs,
+  });
+}));
+
+router.post('/automation/run', HR, wrap(async (req, res) => {
+  const kind = String(req.body?.kind || '');
+  if (!['draft', 'lock'].includes(kind)) return res.status(400).json({ error: 'Loại tác vụ tự động không hợp lệ' });
+  const month = req.body?.month ? String(req.body.month).trim() : '';
+  if (month && !L.validMonth(month)) return res.status(400).json({ error: 'Tháng không hợp lệ (YYYY-MM)' });
+  const targetMonth = month || (kind === 'draft' ? L.today().slice(0, 7) : shiftMonth(L.today().slice(0, 7), -1));
+  try {
+    const result = kind === 'draft'
+      ? await runPayrollAutoDraft({ month: targetMonth, actor: req.user })
+      : await runPayrollAutoLock({ month: targetMonth, actor: req.user });
+    writeRunState(kind, { lastRunDate: null, status: result.status, detail: `[chạy tay] ${result.message}`, notifiedKey: kind === 'lock' && result.status === 'locked' ? '' : undefined });
+    res.json({ ok: true, result });
+  } catch (error) {
+    const message = error && error.message ? error.message : 'Không thể chạy tác vụ tự động';
+    writeRunState(kind, { lastRunDate: null, status: 'failed', detail: `[chạy tay] ${message}` });
+    res.status(Number(error?.statusCode) || 500).json({ error: message });
+  }
 }));
 
 /* ----- Kỳ lương ----- */
@@ -248,6 +298,105 @@ router.delete('/periods/:id/adjustments/:adjId', HR, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+/* ----- Định mức phụ cấp theo chức danh ----- */
+router.get('/position-allowances', HR, wrap(async (_req, res) => {
+  const [positions, rules, employees] = await Promise.all([organization('positions'), positionAllowanceRules(), employeeQuery()]);
+  const byPos = new Map(rules.map((r) => [Number(r.position_id), r]));
+  res.json(positions.map((p) => {
+    const rule = byPos.get(Number(p.id));
+    return {
+      position_id: p.id, name: p.name,
+      base_salary: rule ? Number(rule.base_salary) : 0,
+      allowance: rule ? Number(rule.allowance) : 0,
+      exempt_allowance: rule ? Number(rule.exempt_allowance) : 0,
+      configured: rule ? 1 : 0,
+      headcount: employees.filter((e) => Number(e.position_id) === Number(p.id) && e.status !== 'Nghỉ việc').length,
+    };
+  }));
+}));
+
+router.put('/position-allowances/:positionId', HR, wrap(async (req, res) => {
+  const positionId = Number(req.params.positionId);
+  if (!Number.isSafeInteger(positionId) || positionId < 1) return res.status(400).json({ error: 'Chức danh không hợp lệ' });
+  const positions = await organization('positions');
+  if (!positions.some((p) => Number(p.id) === positionId)) return res.status(404).json({ error: 'Không tìm thấy chức danh' });
+  const baseSalary = money(req.body?.base_salary || 0);
+  const allowance = money(req.body?.allowance);
+  const exempt = money(req.body?.exempt_allowance || 0);
+  if (baseSalary === null || allowance === null || exempt === null || exempt > allowance) {
+    return res.status(400).json({ error: 'Lương/phụ cấp phải là số nguyên ≥ 0 và miễn thuế không lớn hơn tổng phụ cấp' });
+  }
+  const effectiveFrom = req.body?.effective_from ? String(req.body.effective_from).slice(0, 10) : '';
+  if (effectiveFrom && !L.validDate(effectiveFrom)) return res.status(400).json({ error: 'Ngày hiệu lực không hợp lệ' });
+  const rule = await savePositionAllowanceRule(positionId, { base_salary: baseSalary, allowance, exempt_allowance: exempt, updated_by: req.user.email });
+  let applied = 0;
+  if (req.body?.apply_now !== false) {
+    const employees = (await employeeQuery()).filter((e) => Number(e.position_id) === positionId && e.status !== 'Nghỉ việc');
+    for (const employee of employees) {
+      await applyPositionRuleToEmployee(employee, rule, {
+        actor: req.user, effective_from: effectiveFrom || undefined,
+        note: `Định mức lương/chức danh (hiệu lực ${effectiveFrom || L.today()})`,
+      });
+      applied += 1;
+    }
+  }
+  audit(req.user, `Lưu định mức lương chức danh #${positionId}: CB ${baseSalary}, phụ cấp ${allowance} (miễn thuế ${exempt}), áp cho ${applied} nhân viên`);
+  res.json({ ok: true, rule, applied });
+}));
+
+/* ----- Chính sách thưởng chuyên cần & thưởng cuối năm ----- */
+router.get('/bonus-policy', HR, wrap(async (_req, res) => {
+  res.json(await bonusPolicy());
+}));
+
+router.put('/bonus-policy', HR, wrap(async (req, res) => {
+  const row = await updateBonusPolicy(req.body || {});
+  audit(req.user, 'Cập nhật tham số quy chế thưởng và tăng lương theo thâm niên');
+  res.json(row);
+}));
+
+// Đồng bộ mốc tăng lương theo thâm niên cho nhân viên đã có lương (idempotent).
+router.post('/salary/sync-tenure', HR, wrap(async (req, res) => {
+  const employees = (await employeeQuery()).filter((e) => e.status !== 'Nghỉ việc' && e.start_date);
+  const salaries = new Set((await payrollSalaries()).map((s) => Number(s.employee_id)));
+  let updated = 0;
+  for (const employee of employees) {
+    if (!salaries.has(employee.id)) continue;
+    try {
+      const r = await syncTenureRaises(employee.id, employee.start_date, req.user.email);
+      updated += r.applied || 0;
+    } catch (error) {
+      console.error(`Không đồng bộ mốc tăng lương cho #${employee.id}:`, error.message);
+    }
+  }
+  audit(req.user, `Đồng bộ mốc tăng lương thâm niên: ${updated} mốc mới`);
+  res.json({ ok: true, updated });
+}));
+
+router.get('/periods/:id/bonus-preview', HR, wrap(async (req, res) => {
+  const current = await period(req.params.id);
+  if (!current) return res.status(404).json({ error: 'Không tìm thấy kỳ lương' });
+  const kind = String(req.query.kind || 'attendance');
+  const year = req.query.year ? Number(req.query.year) : undefined;
+  res.json(await bonusPreview(current.id, kind, year));
+}));
+
+router.post('/periods/:id/bonus-apply', HR, wrap(async (req, res) => {
+  const current = await period(req.params.id);
+  if (!current) return res.status(404).json({ error: 'Không tìm thấy kỳ lương' });
+  if (current.status !== 'Nháp') return res.status(400).json({ error: 'Kỳ lương đã chốt, không thể ghi nhận thưởng' });
+  const kind = String(req.body?.kind || 'attendance');
+  let items = Array.isArray(req.body?.items) ? req.body.items : null;
+  if (!items) {
+    const preview = await bonusPreview(current.id, kind, req.body?.year ? Number(req.body.year) : undefined);
+    items = preview.items.filter((x) => Number(x.amount) > 0);
+  }
+  const result = await applyBonusSuggestions(current.id, kind, items);
+  const kindLabel = kind === 'attendance' ? 'chuyên cần' : kind === 'performance' ? 'hiệu suất' : 'cuối năm';
+  audit(req.user, `Ghi nhận thưởng ${kindLabel} cho kỳ ${current.month}: ${result.applied} nhân viên (thay thế ${result.replaced_previous} khoản cũ)`);
+  res.json(result);
+}));
+
 router.post('/periods/:id/calculate', HR, wrap(async (req, res) => {
   const current = await period(req.params.id);
   if (!current) return res.status(404).json({ error: 'Không tìm thấy kỳ lương' });
@@ -270,18 +419,10 @@ router.post('/periods/:id/lock', HR, wrap(async (req, res) => {
       code: 'PAYROLL_CRITICAL_ALERTS', critical: critical.slice(0, 50), total: critical.length,
     });
   }
-  const employeeEmails = (await employeesByIds(payslips.map((slip) => slip.employee_id))).map((employee) => employee.email);
-  const employees = await usersByEmails(employeeEmails);
-  await lockPayrollPeriod(current.id);
-  employees.forEach((employee) => {
-    notifyUser(employee.id, 'Phiếu lương đã sẵn sàng', `Phiếu lương tháng ${current.month} đã được chốt.`, '/pay');
-  });
-  notifyWorkflowEmail(
-    employees.map((employee) => employee.email),
-    'Phiếu lương đã sẵn sàng',
-    `Phiếu lương tháng ${current.month} đã được chốt. Đăng nhập hệ thống để xem phiếu lương.`,
+  await lockWithNotifications(
+    current, payslips, req.user,
+    `Chốt kỳ lương ${current.month}${critical.length ? ` (xác nhận cảnh báo: ${String(req.body.reason).trim().slice(0, 200)})` : ''}`,
   );
-  audit(req.user, `Chốt kỳ lương ${current.month}${critical.length ? ` (xác nhận cảnh báo: ${String(req.body.reason).trim().slice(0, 200)})` : ''}`);
   res.json({ ok: true });
 }));
 

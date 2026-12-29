@@ -29,6 +29,7 @@ interface Salary {
   dependents: number;
   insured: number;
   insured_salary: number;
+  origin_base_salary?: number;
 }
 
 interface Employee {
@@ -37,6 +38,7 @@ interface Employee {
   name: string;
   email: string;
   department?: string;
+  position_id?: number | null;
   status: string;
   start_date: string;
 }
@@ -47,6 +49,8 @@ interface Summary {
   paid_leave: number;
   unpaid_leave: number;
   absent: number;
+  late?: number;
+  ot_hours?: number;
 }
 
 interface AttendanceDay {
@@ -56,6 +60,14 @@ interface AttendanceDay {
   check_out: string | null;
   hours: number | null;
   leave: { paid?: boolean; frac?: number } | null;
+  ot_hours?: number;
+  source?: string | null;
+}
+
+interface OvertimeDetailRow {
+  employee_id: number;
+  date: string;
+  hours: number;
 }
 
 interface AdvanceRequest {
@@ -143,6 +155,16 @@ function today() {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+/** Add N months to a YYYY-MM-DD date, clamping the day to the last day of the target month. */
+function addMonthsIso(date: string, months: number) {
+  const [year, month, day] = date.split('-').map(Number);
+  const total = year * 12 + (month - 1) + months;
+  const targetYear = Math.floor(total / 12);
+  const targetMonth = total % 12 + 1;
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+  return `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(Math.min(day, lastDay)).padStart(2, '0')}`;
+}
+
 function parseBrackets(value: string) {
   const parts = String(value || '').split(';').map((part) => part.trim()).filter(Boolean);
   if (!parts.length) throw new BadRequestException('Tax brackets are empty');
@@ -183,10 +205,11 @@ function calcPayslip(
   settings: Record<string, string>,
   adjustment: { bonus?: number; penalty?: number; advance?: number },
   overtime: { hours: number; pay: number },
+  override?: { baseEarned?: number; allowanceEarned?: number; exempt?: number },
 ) {
   const ratio = summary.std_days > 0 ? Math.min(1, (summary.present + summary.paid_leave) / summary.std_days) : 1;
-  const baseEarned = Math.round(salary.base_salary * ratio);
-  const allowanceEarned = Math.round(salary.allowance * ratio);
+  const baseEarned = override?.baseEarned != null ? override.baseEarned : Math.round(salary.base_salary * ratio);
+  const allowanceEarned = override?.allowanceEarned != null ? override.allowanceEarned : Math.round(salary.allowance * ratio);
   const bonus = Math.round(adjustment.bonus || 0);
   const penalty = Math.round(adjustment.penalty || 0);
   const advance = Math.round(adjustment.advance || 0);
@@ -202,7 +225,7 @@ function calcPayslip(
       + (Math.min(insuredSalary, Number(settings.cap_bhtn)) * Number(settings.bhtn_rate)) / 100,
     );
   }
-  const exempt = Math.min(Math.round(salary.exempt_allowance * ratio), allowanceEarned);
+  const exempt = override?.exempt != null ? override.exempt : Math.min(Math.round(salary.exempt_allowance * ratio), allowanceEarned);
   const taxable = Math.max(0, gross - exempt - insurance - Number(settings.personal_deduction)
     - salary.dependents * Number(settings.dependent_deduction));
   const tax = calcTax(taxable, parseBrackets(settings.tax_brackets));
@@ -223,6 +246,284 @@ function calcPayslip(
   };
 }
 
+function groupOvertimeByEmployee(rows: OvertimeDetailRow[]) {
+  const map = new Map<number, Array<{ date: string; hours: number }>>();
+  for (const row of rows) {
+    const employeeId = Number(row.employee_id);
+    const item = { date: String(row.date), hours: Number(row.hours) || 0 };
+    const list = map.get(employeeId);
+    if (list) list.push(item);
+    else map.set(employeeId, [item]);
+  }
+  return map;
+}
+
+/**
+ * Reconcile approved OT requests with OT hours actually measured from face-kiosk scans.
+ * - require_approval: pays MIN(approved total for that date, actual OT from kiosk scan).
+ * - auto_from_scan: pays actual OT from kiosk scan without needing a prior request.
+ * Manual/imported attendance rows (source !== 'kiosk') are left unclamped for backward compatibility.
+ */
+export function reconcileOvertimeRows(
+  approvedRows: Array<{ date: string; hours: number }>,
+  days: Array<{ date: string; source?: string | null; ot_hours?: number }> = [],
+  mode = 'require_approval',
+) {
+  const approvedByDate = new Map<string, number>();
+  for (const row of approvedRows || []) {
+    const date = String(row.date);
+    approvedByDate.set(date, (approvedByDate.get(date) || 0) + (Number(row.hours) || 0));
+  }
+  const dayByDate = new Map(days.map((day) => [String(day.date), day]));
+  const result: Array<{ date: string; hours: number }> = [];
+  if (mode === 'auto_from_scan') {
+    for (const day of days) {
+      if (day.source === 'kiosk' && Number(day.ot_hours || 0) > 0) {
+        result.push({ date: String(day.date), hours: Number(day.ot_hours) });
+      }
+    }
+    for (const [date, total] of approvedByDate.entries()) {
+      if (dayByDate.get(date)?.source !== 'kiosk' && total > 0) result.push({ date, hours: total });
+    }
+  } else {
+    for (const [date, total] of approvedByDate.entries()) {
+      const day = dayByDate.get(date);
+      const hours = day?.source === 'kiosk' ? Math.min(total, Number(day.ot_hours || 0)) : total;
+      if (hours > 0) result.push({ date, hours });
+    }
+  }
+  return result.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function overtimeRateFor(date: string, settings: Record<string, string>, holidays: Set<string>) {
+  const fallback = Number(settings.overtime_rate);
+  const safeFallback = Number.isFinite(fallback) && fallback > 0 ? fallback : 1.5;
+  const rateOf = (key: string) => {
+    const value = Number(settings[key]);
+    return Number.isFinite(value) && value > 0 ? value : safeFallback;
+  };
+  if (holidays.has(date)) return rateOf('ot_holiday_rate');
+  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();
+  if (dow === 0 || (dow === 6 && settings.work_saturday !== '1')) return rateOf('ot_weekend_rate');
+  return rateOf('ot_weekday_rate');
+}
+
+export function calcOvertimePay(
+  baseSalary: number,
+  stdDays: number,
+  rows: Array<{ date: string; hours: number }>,
+  settings: Record<string, string>,
+  holidays: Set<string>,
+) {
+  const totalHours = round2(rows.reduce((sum, row) => sum + (Number(row.hours) || 0), 0));
+  if (!(baseSalary > 0) || !(stdDays > 0) || totalHours <= 0) return { hours: totalHours, pay: 0 };
+  const hourly = baseSalary / stdDays / 8;
+  let raw = 0;
+  for (const row of rows) {
+    const hours = Number(row.hours) || 0;
+    if (hours <= 0) continue;
+    raw += hourly * hours * overtimeRateFor(row.date, settings, holidays);
+  }
+  return { hours: totalHours, pay: Math.round(raw) };
+}
+
+function addIsoDays(date: string, delta: number) {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+}
+
+export interface ProratedComponents {
+  baseEarned: number;
+  allowanceEarned: number;
+  exempt: number;
+}
+
+/**
+ * Compute earned base salary and allowances for a month when salary revisions can start
+ * mid-month. For months without a mid-month change this returns the exact legacy formula
+ * (anchored on the latest revision effective at month start, not future revisions).
+ */
+export function prorateMonthlySalary(
+  month: string,
+  days: Array<{ date: string; workday?: boolean; credited_days?: number }>,
+  summary: { std_days: number; present: number; paid_leave: number },
+  fallbackSalary: { base_salary: number; allowance: number; exempt_allowance: number },
+  history: Array<{ effective_from: string; base_salary: number; allowance: number; exempt_allowance: number }> = [],
+): ProratedComponents {
+  const stdDays = Number(summary.std_days) || 0;
+  const monthStart = `${month}-01`;
+  const monthEnd = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).toISOString().slice(0, 10);
+  const sorted = [...history]
+    .filter((r) => validDate(r.effective_from) && r.effective_from <= monthEnd)
+    .sort((a, b) => a.effective_from.localeCompare(b.effective_from));
+
+  const legacyWith = (rec: { base_salary: number; allowance: number; exempt_allowance: number }): ProratedComponents => {
+    const ratio = stdDays > 0 ? Math.min(1, (Number(summary.present || 0) + Number(summary.paid_leave || 0)) / stdDays) : 1;
+    const allowanceEarned = Math.round(rec.allowance * ratio);
+    return {
+      baseEarned: Math.round(rec.base_salary * ratio),
+      allowanceEarned,
+      exempt: Math.min(Math.round(rec.exempt_allowance * ratio), allowanceEarned),
+    };
+  };
+
+  if (!sorted.length || !(stdDays > 0)) return legacyWith(fallbackSalary);
+
+  const anchor = sorted.filter((r) => r.effective_from <= monthStart).pop() || sorted[0];
+  const breakpoints = [...new Set(sorted.filter((r) => r.effective_from > monthStart).map((r) => r.effective_from))].sort();
+  if (!breakpoints.length) return legacyWith(anchor);
+
+  const allPoints = [monthStart, ...breakpoints];
+  let baseEarned = 0;
+  let allowanceEarned = 0;
+  let exempt = 0;
+  for (let i = 0; i < allPoints.length; i++) {
+    const from = allPoints[i];
+    const to = i + 1 < allPoints.length ? addIsoDays(allPoints[i + 1], -1) : monthEnd;
+    const record = sorted.filter((r) => r.effective_from <= from).pop() || anchor;
+    const segDays = days.filter((d) => d.workday && d.date >= from && d.date <= to);
+    const capCredit = Math.min(
+      segDays.reduce((sum, d) => sum + Number(d.credited_days ?? 0), 0),
+      segDays.length,
+    );
+    baseEarned += Math.round((record.base_salary * capCredit) / stdDays);
+    const allowPart = Math.round((record.allowance * capCredit) / stdDays);
+    allowanceEarned += allowPart;
+    exempt += Math.min(allowPart, Math.round((record.exempt_allowance * capCredit) / stdDays));
+  }
+  return { baseEarned, allowanceEarned, exempt };
+}
+
+export interface BonusPolicyRow {
+  attendance_full_amount: number;
+  attendance_max_late: number;
+  attendance_partial_max_late: number;
+  attendance_partial_rate: number;
+  attendance_max_absent: number;
+  tet_base_amount: number;
+  tet_min_months: number;
+  tet_full_kpi_late_max: number;
+  tet_kpi_rate_full: number;
+  tet_kpi_normal_late_max: number;
+  tet_kpi_rate_normal: number;
+  tet_kpi_rate_low: number;
+  tet_max_absent: number;
+  perf_rate_a: number;
+  perf_rate_b: number;
+  perf_min_ot_hours: number;
+  raise_6m_rate: number;
+  raise_1y_rate: number;
+  raise_2y_rate: number;
+}
+
+export interface PositionSalaryRule {
+  position_id: number;
+  base_salary: number;
+  allowance: number;
+  exempt_allowance: number;
+  updated_by: string;
+  updated_at: string;
+}
+
+/** Auto performance bonus by attendance + overtime (A = 10%, B = 5%, C = 0). */
+export function calcPerformanceBonus(
+  stats: { late: number; absent: number; ot_hours: number },
+  baseSalary: number,
+  policy: BonusPolicyRow,
+) {
+  const late = Number(stats.late || 0);
+  const absent = Number(stats.absent || 0);
+  const otHours = Number(stats.ot_hours || 0);
+  const base = Math.max(0, Number(baseSalary || 0));
+  const minOt = Math.max(0, Number(policy.perf_min_ot_hours || 0));
+  let grade = 'C';
+  let rate = 0;
+  let note = `Hiệu suất C: đi muộn ${late} lần, vắng ${absent} ngày, tăng ca ${otHours}h`;
+  if (absent === 0 && late === 0 && otHours >= minOt) {
+    grade = 'A';
+    rate = Math.max(0, Number(policy.perf_rate_a || 0));
+    note = `Hiệu suất A: 0 muộn, 0 vắng, tăng ca ${otHours}h (≥${minOt}h)`;
+  } else if (absent === 0 && late <= Number(policy.attendance_partial_max_late || 0)) {
+    grade = 'B';
+    rate = Math.max(0, Number(policy.perf_rate_b || 0));
+    note = `Hiệu suất B: đi muộn ${late} lần, 0 vắng, tăng ca ${otHours}h`;
+  }
+  const amount = rate > 0 ? Math.round((base * rate) / 1000) * 1000 : 0;
+  return { amount, grade, rate, note };
+}
+
+/** Tenure raise milestones computed on the ORIGINAL base salary (6m/1y/2y). */
+export function tenureRaiseSchedule(startDate: string, originBase: number, policy: BonusPolicyRow) {
+  if (!validDate(startDate) || !(Number(originBase) > 0)) return [];
+  const base = Number(originBase);
+  const steps = [
+    { months: 6, rate: Math.max(0, Number(policy.raise_6m_rate || 0)), label: 'Tăng lương 6 tháng thâm niên' },
+    { months: 12, rate: Math.max(0, Number(policy.raise_1y_rate || 0)), label: 'Tăng lương 1 năm thâm niên' },
+    { months: 24, rate: Math.max(0, Number(policy.raise_2y_rate || 0)), label: 'Tăng lương 2 năm thâm niên' },
+  ];
+  return steps.filter((step) => step.rate > 0).map((step) => ({
+    months: step.months,
+    rate: step.rate,
+    label: step.label,
+    effective_from: addMonthsIso(startDate, step.months),
+    base_salary: Math.round((base * (1 + step.rate)) / 1000) * 1000,
+  }));
+}
+
+export function calcAttendanceBonus(stats: { late: number; absent: number }, policy: BonusPolicyRow) {
+  const late = Number(stats.late || 0);
+  const absent = Number(stats.absent || 0);
+  const full = Math.max(0, Math.round(Number(policy.attendance_full_amount || 0)));
+  if (absent > Number(policy.attendance_max_absent)) {
+    return { amount: 0, note: `Vắng ${absent} ngày (vượt ngưỡng ${policy.attendance_max_absent} ngày)` };
+  }
+  if (late <= Number(policy.attendance_max_late)) {
+    return { amount: full, note: `Chuyên cần đủ: đi muộn ${late} lần, vắng ${absent} ngày` };
+  }
+  if (late <= Number(policy.attendance_partial_max_late)) {
+    const amount = Math.round((full * Number(policy.attendance_partial_rate)) / 1000) * 1000;
+    return { amount, note: `Chuyên cần mức phần (${policy.attendance_partial_rate * 100}%): đi muộn ${late} lần` };
+  }
+  return { amount: 0, note: `Đi muộn ${late} lần (vượt ngưỡng ${policy.attendance_partial_max_late} lần)` };
+}
+
+/** Số tháng làm việc trong năm (tính đến 31/12); tháng vào làm có ngày ≤ 15 tính tròn 1 tháng, sau 15 trừ 1 tháng. */
+export function monthsWorkedInYear(startDate: string, year: number) {
+  if (!startDate || !validDate(startDate)) return 12;
+  if (startDate > `${year}-12-31`) return 0;
+  if (startDate < `${year}-01-01`) return 12;
+  const [y, m, d] = startDate.split('-').map(Number);
+  const firstMonth = d > 15 ? m + 1 : m;
+  return Math.max(0, Math.min(12, 12 - firstMonth + 1));
+}
+
+export function calcYearEndBonus(
+  input: { year: number; start_date?: string; base_salary: number; late: number; absent: number },
+  policy: BonusPolicyRow,
+) {
+  const months = monthsWorkedInYear(String(input.start_date || ''), Number(input.year));
+  if (months < Number(policy.tet_min_months)) {
+    return { amount: 0, months, kpi_rate: 0, note: `Thâm niên ${months} tháng (dưới mức tối thiểu ${policy.tet_min_months} tháng)` };
+  }
+  const late = Number(input.late || 0);
+  const absent = Number(input.absent || 0);
+  let kpiRate = Number(policy.tet_kpi_rate_low);
+  if (late <= Number(policy.tet_full_kpi_late_max) && absent === 0) kpiRate = Number(policy.tet_kpi_rate_full);
+  else if (late <= Number(policy.tet_kpi_normal_late_max) && absent <= 1) kpiRate = Number(policy.tet_kpi_rate_normal);
+  else if (absent > Number(policy.tet_max_absent)) kpiRate = 0;
+
+  const fixedBase = Math.max(0, Number(policy.tet_base_amount || 0));
+  const base = fixedBase > 0 ? fixedBase : Math.max(0, Number(input.base_salary || 0));
+  const amount = kpiRate <= 0 ? 0 : Math.round((base * (months / 12) * kpiRate) / 1000) * 1000;
+  const baseLabel = fixedBase > 0 ? 'mức cố định' : 'lương cơ bản';
+  return {
+    amount,
+    months,
+    kpi_rate: kpiRate,
+    note: `Thưởng cuối năm ${input.year}: ${months}/12 tháng thâm niên × ${baseLabel} × hệ số ${kpiRate} (muộn ${late}, vắng ${absent})`,
+  };
+}
+
 @Injectable()
 export class PayrollService implements OnModuleDestroy {
   private readonly db: DatabaseSync;
@@ -240,7 +541,8 @@ export class PayrollService implements OnModuleDestroy {
         exempt_allowance INTEGER NOT NULL DEFAULT 0,
         dependents INTEGER NOT NULL DEFAULT 0,
         insured INTEGER NOT NULL DEFAULT 1,
-        insured_salary INTEGER NOT NULL DEFAULT 0
+        insured_salary INTEGER NOT NULL DEFAULT 0,
+        origin_base_salary INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS payroll_periods (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -304,6 +606,74 @@ export class PayrollService implements OnModuleDestroy {
       );
       CREATE INDEX IF NOT EXISTS idx_advance_employee_month ON advance_requests(employee_id, month, status);
       CREATE INDEX IF NOT EXISTS idx_advance_status ON advance_requests(status, created_at);
+      CREATE TABLE IF NOT EXISTS salary_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id INTEGER NOT NULL,
+        effective_from TEXT NOT NULL,
+        base_salary INTEGER NOT NULL DEFAULT 0,
+        allowance INTEGER NOT NULL DEFAULT 0,
+        exempt_allowance INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        UNIQUE (employee_id, effective_from)
+      );
+      CREATE INDEX IF NOT EXISTS idx_salary_history_emp ON salary_history(employee_id, effective_from);
+      CREATE TABLE IF NOT EXISTS position_allowance_rules (
+        position_id INTEGER PRIMARY KEY,
+        base_salary INTEGER NOT NULL DEFAULT 0,
+        allowance INTEGER NOT NULL DEFAULT 0,
+        exempt_allowance INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+      );
+      CREATE TABLE IF NOT EXISTS bonus_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        attendance_full_amount INTEGER NOT NULL DEFAULT 500000,
+        attendance_max_late INTEGER NOT NULL DEFAULT 0,
+        attendance_partial_max_late INTEGER NOT NULL DEFAULT 2,
+        attendance_partial_rate REAL NOT NULL DEFAULT 0.5,
+        attendance_max_absent REAL NOT NULL DEFAULT 0,
+        tet_base_amount INTEGER NOT NULL DEFAULT 0,
+        tet_min_months INTEGER NOT NULL DEFAULT 3,
+        tet_full_kpi_late_max INTEGER NOT NULL DEFAULT 2,
+        tet_kpi_rate_full REAL NOT NULL DEFAULT 1.2,
+        tet_kpi_normal_late_max INTEGER NOT NULL DEFAULT 4,
+        tet_kpi_rate_normal REAL NOT NULL DEFAULT 1.0,
+        tet_kpi_rate_low REAL NOT NULL DEFAULT 0.8,
+        tet_max_absent REAL NOT NULL DEFAULT 2,
+        perf_rate_a REAL NOT NULL DEFAULT 0.1,
+        perf_rate_b REAL NOT NULL DEFAULT 0.05,
+        perf_min_ot_hours REAL NOT NULL DEFAULT 8,
+        raise_6m_rate REAL NOT NULL DEFAULT 0.05,
+        raise_1y_rate REAL NOT NULL DEFAULT 0.1,
+        raise_2y_rate REAL NOT NULL DEFAULT 0.15
+      );
+    `);
+    // Migrations for databases created before the salary-grade / performance / tenure-raise policy.
+    for (const sql of [
+      'ALTER TABLE employee_salary ADD COLUMN origin_base_salary INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE position_allowance_rules ADD COLUMN base_salary INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE bonus_policy ADD COLUMN perf_rate_a REAL NOT NULL DEFAULT 0.1',
+      'ALTER TABLE bonus_policy ADD COLUMN perf_rate_b REAL NOT NULL DEFAULT 0.05',
+      'ALTER TABLE bonus_policy ADD COLUMN perf_min_ot_hours REAL NOT NULL DEFAULT 8',
+      'ALTER TABLE bonus_policy ADD COLUMN raise_6m_rate REAL NOT NULL DEFAULT 0.05',
+      'ALTER TABLE bonus_policy ADD COLUMN raise_1y_rate REAL NOT NULL DEFAULT 0.1',
+      'ALTER TABLE bonus_policy ADD COLUMN raise_2y_rate REAL NOT NULL DEFAULT 0.15',
+    ]) {
+      try { this.db.exec(sql); } catch { /* column already exists */ }
+    }
+    this.db.exec(`
+      INSERT OR IGNORE INTO bonus_policy(id) VALUES (1);
+      INSERT OR IGNORE INTO salary_history(employee_id, effective_from, base_salary, allowance, exempt_allowance, note, created_by)
+        SELECT employee_id, '2000-01-01', base_salary, allowance, exempt_allowance, 'Số dư lương ban đầu', 'system' FROM employee_salary;
+    `);
+    // Seed default salary grades for common positions (only when no rule exists for that position).
+    this.db.exec(`
+      INSERT OR IGNORE INTO position_allowance_rules(position_id, base_salary, allowance, exempt_allowance, updated_by)
+        VALUES (1, 6000000, 500000, 500000, 'system'),
+               (2, 8000000, 1000000, 750000, 'system'),
+               (3, 15000000, 2000000, 1250000, 'system');
     `);
   }
 
@@ -362,17 +732,252 @@ export class PayrollService implements OnModuleDestroy {
     return this.db.prepare('SELECT * FROM employee_salary WHERE employee_id = ?').get(employeeId) as Salary | undefined;
   }
 
-  upsertSalary(employeeId: number, salary: Omit<Salary, 'employee_id'>) {
+  upsertSalary(employeeId: number, salary: Omit<Salary, 'employee_id'>, meta?: { effective_from?: string; note?: string; created_by?: string; start_date?: string }) {
+    const effectiveFrom = meta?.effective_from ? String(meta.effective_from) : today();
+    if (!validDate(effectiveFrom)) throw new BadRequestException('Ngày hiệu lực lương không hợp lệ (YYYY-MM-DD)');
     const previous = this.getSalary(employeeId) || null;
-    this.db.prepare(`INSERT INTO employee_salary
-      (employee_id, base_salary, allowance, exempt_allowance, dependents, insured, insured_salary)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(employee_id) DO UPDATE SET base_salary=excluded.base_salary, allowance=excluded.allowance,
-        exempt_allowance=excluded.exempt_allowance, dependents=excluded.dependents,
-        insured=excluded.insured, insured_salary=excluded.insured_salary`)
-      .run(employeeId, salary.base_salary, salary.allowance, salary.exempt_allowance,
-        salary.dependents, salary.insured, salary.insured_salary);
+    const actor = String(meta?.created_by || 'system').slice(0, 200);
+    this.transaction(() => {
+      if (previous && effectiveFrom > '2000-01-02'
+        && !this.db.prepare('SELECT 1 FROM salary_history WHERE employee_id = ? AND effective_from < ?').get(employeeId, effectiveFrom)) {
+        this.db.prepare(`INSERT OR IGNORE INTO salary_history(employee_id, effective_from, base_salary, allowance, exempt_allowance, note, created_by)
+          VALUES (?, '2000-01-01', ?, ?, ?, 'Mức lương trước điều chỉnh', ?)`)
+          .run(employeeId, previous.base_salary, previous.allowance, previous.exempt_allowance, actor);
+      }
+      const noteText = String(meta?.note || 'Cập nhật thiết lập lương').slice(0, 200);
+      // Chỉnh lương thủ công từ một ngày trở đi thì gỡ các mốc tăng lương tự động từ ngày đó,
+      // tránh mốc cũ ghi đè lên mức lương HR vừa đặt.
+      if (!noteText.startsWith('Tăng lương')) {
+        this.db.prepare("DELETE FROM salary_history WHERE employee_id = ? AND effective_from >= ? AND note LIKE 'Tăng lương % thâm niên'")
+          .run(employeeId, effectiveFrom);
+      }
+      this.db.prepare(`INSERT INTO salary_history(employee_id, effective_from, base_salary, allowance, exempt_allowance, note, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(employee_id, effective_from) DO UPDATE SET base_salary=excluded.base_salary,
+          allowance=excluded.allowance, exempt_allowance=excluded.exempt_allowance,
+          note=excluded.note, created_by=excluded.created_by`)
+        .run(employeeId, effectiveFrom, salary.base_salary, salary.allowance, salary.exempt_allowance,
+          noteText, actor);
+
+      // employee_salary reflects what is effective TODAY (future-dated raises stay only in history).
+      const activeRow = this.db.prepare(
+        'SELECT base_salary, allowance, exempt_allowance FROM salary_history WHERE employee_id = ? AND effective_from <= ? ORDER BY effective_from DESC LIMIT 1',
+      ).get(employeeId, today()) as { base_salary: number; allowance: number; exempt_allowance: number } | undefined;
+      const effective = activeRow || salary;
+      const originBase = previous?.origin_base_salary || salary.base_salary;
+      this.db.prepare(`INSERT INTO employee_salary
+        (employee_id, base_salary, allowance, exempt_allowance, dependents, insured, insured_salary, origin_base_salary)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(employee_id) DO UPDATE SET base_salary=excluded.base_salary, allowance=excluded.allowance,
+          exempt_allowance=excluded.exempt_allowance, dependents=excluded.dependents,
+          insured=excluded.insured, insured_salary=excluded.insured_salary,
+          origin_base_salary=CASE WHEN employee_salary.origin_base_salary > 0 THEN employee_salary.origin_base_salary ELSE excluded.origin_base_salary END`)
+        .run(employeeId, effective.base_salary, effective.allowance, effective.exempt_allowance,
+          salary.dependents, salary.insured, salary.insured_salary, originBase);
+      // Chỉ tự tạo mốc tăng lương khi thiết lập lương lần đầu; HR sửa tay không bị mốc cũ ghi đè.
+      if (meta?.start_date && !previous) this.applyTenureMilestones(employeeId, String(meta.start_date), actor);
+    });
     return { previous, salary: this.getSalary(employeeId) };
+  }
+
+  /** Idempotently write 6m/1y/2y tenure raise milestones into salary_history and refresh today's salary. */
+  applyTenureMilestones(employeeId: number, startDate: string, actor = 'system') {
+    if (!validDate(startDate)) return { applied: 0 };
+    const current = this.getSalary(employeeId);
+    if (!current || !(current.base_salary > 0)) return { applied: 0 };
+    const policy = this.getBonusPolicy();
+    const originBase = Number(current.origin_base_salary || 0) > 0 ? Number(current.origin_base_salary) : current.base_salary;
+    const milestones = tenureRaiseSchedule(startDate, originBase, policy);
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO salary_history
+      (employee_id, effective_from, base_salary, allowance, exempt_allowance, note, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    let applied = 0;
+    for (const milestone of milestones) {
+      const active = this.db.prepare(
+        'SELECT allowance, exempt_allowance FROM salary_history WHERE employee_id = ? AND effective_from <= ? ORDER BY effective_from DESC LIMIT 1',
+      ).get(employeeId, milestone.effective_from) as { allowance: number; exempt_allowance: number } | undefined;
+      const info = insert.run(employeeId, milestone.effective_from, milestone.base_salary,
+        active ? active.allowance : current.allowance, active ? active.exempt_allowance : current.exempt_allowance,
+        milestone.label, actor);
+      applied += Number(info.changes);
+    }
+    const activeToday = this.db.prepare(
+      'SELECT base_salary, allowance, exempt_allowance FROM salary_history WHERE employee_id = ? AND effective_from <= ? ORDER BY effective_from DESC LIMIT 1',
+    ).get(employeeId, today()) as { base_salary: number; allowance: number; exempt_allowance: number } | undefined;
+    if (activeToday) {
+      this.db.prepare('UPDATE employee_salary SET base_salary = ?, allowance = ?, exempt_allowance = ? WHERE employee_id = ?')
+        .run(activeToday.base_salary, activeToday.allowance, activeToday.exempt_allowance, employeeId);
+    }
+    return { applied };
+  }
+
+  deleteSalary(employeeId: number) {
+    const id = positiveId(employeeId);
+    const hasPayslips = Boolean(this.db.prepare('SELECT 1 FROM payslips WHERE employee_id = ?').get(id));
+    const hasAdvances = Boolean(this.db.prepare('SELECT 1 FROM advance_requests WHERE employee_id = ?').get(id));
+    const hasAdjustments = Boolean(this.db.prepare('SELECT 1 FROM payroll_adjustments WHERE employee_id = ?').get(id));
+    if (hasPayslips || hasAdvances || hasAdjustments) {
+      throw new ConflictException('Nhân viên đã có dữ liệu lương, không thể xóa thiết lập lương');
+    }
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM salary_history WHERE employee_id = ?').run(id);
+      this.db.prepare('DELETE FROM employee_salary WHERE employee_id = ?').run(id);
+      return { ok: true };
+    });
+  }
+
+  salaryHistory(employeeId: number) {
+    return this.db.prepare('SELECT * FROM salary_history WHERE employee_id = ? ORDER BY effective_from DESC, id DESC')
+      .all(positiveId(employeeId));
+  }
+
+  salaryHistoryForEmployees(employeeIds: number[]) {
+    const ids = [...new Set(employeeIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+    if (!ids.length) return [];
+    return this.db.prepare(`SELECT * FROM salary_history WHERE employee_id IN (${ids.map(() => '?').join(',')}) ORDER BY employee_id, effective_from`)
+      .all(...ids);
+  }
+
+  listPositionAllowanceRules() {
+    return this.db.prepare('SELECT * FROM position_allowance_rules ORDER BY position_id').all();
+  }
+
+  upsertPositionAllowanceRule(positionId: number, input: { base_salary?: number; allowance: number; exempt_allowance: number; updated_by?: string }) {
+    const pid = positiveId(positionId);
+    const baseSalary = Number(input?.base_salary ?? 0);
+    const allowance = Number(input?.allowance);
+    const exempt = Number(input?.exempt_allowance ?? 0);
+    if (!Number.isInteger(baseSalary) || baseSalary < 0 || !Number.isInteger(allowance) || allowance < 0
+      || !Number.isInteger(exempt) || exempt < 0 || exempt > allowance) {
+      throw new BadRequestException('Định mức lương/phụ cấp không hợp lệ (số nguyên ≥ 0, miễn thuế không lớn hơn tổng phụ cấp)');
+    }
+    this.db.prepare(`INSERT INTO position_allowance_rules(position_id, base_salary, allowance, exempt_allowance, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+      ON CONFLICT(position_id) DO UPDATE SET base_salary=excluded.base_salary, allowance=excluded.allowance,
+        exempt_allowance=excluded.exempt_allowance, updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+      .run(pid, baseSalary, allowance, exempt, String(input?.updated_by || '').slice(0, 200));
+    return this.db.prepare('SELECT * FROM position_allowance_rules WHERE position_id = ?').get(pid);
+  }
+
+  getBonusPolicy(): BonusPolicyRow {
+    return this.db.prepare('SELECT * FROM bonus_policy WHERE id = 1').get() as unknown as BonusPolicyRow;
+  }
+
+  updateBonusPolicy(patch: Record<string, unknown>) {
+    const current = this.getBonusPolicy() as unknown as Record<string, number>;
+    const nonNeg = [
+      'attendance_full_amount', 'attendance_max_late', 'attendance_partial_max_late', 'attendance_partial_rate',
+      'attendance_max_absent', 'tet_base_amount', 'tet_min_months', 'tet_full_kpi_late_max',
+      'tet_kpi_rate_full', 'tet_kpi_normal_late_max', 'tet_kpi_rate_normal', 'tet_kpi_rate_low', 'tet_max_absent',
+      'perf_rate_a', 'perf_rate_b', 'perf_min_ot_hours', 'raise_6m_rate', 'raise_1y_rate', 'raise_2y_rate',
+    ];
+    const next: Record<string, number> = { ...current };
+    for (const key of nonNeg) {
+      if (patch?.[key] === undefined || patch?.[key] === null || patch?.[key] === '') continue;
+      const value = Number(patch[key]);
+      if (!Number.isFinite(value) || value < 0 || value > 1e9) throw new BadRequestException(`Tham số thưởng không hợp lệ: ${key}`);
+      next[key] = value;
+    }
+    this.db.prepare(`UPDATE bonus_policy SET
+      attendance_full_amount=?, attendance_max_late=?, attendance_partial_max_late=?, attendance_partial_rate=?,
+      attendance_max_absent=?, tet_base_amount=?, tet_min_months=?, tet_full_kpi_late_max=?,
+      tet_kpi_rate_full=?, tet_kpi_normal_late_max=?, tet_kpi_rate_normal=?, tet_kpi_rate_low=?, tet_max_absent=?,
+      perf_rate_a=?, perf_rate_b=?, perf_min_ot_hours=?, raise_6m_rate=?, raise_1y_rate=?, raise_2y_rate=? WHERE id = 1`)
+      .run(...nonNeg.map((k) => next[k]));
+    return this.getBonusPolicy();
+  }
+
+  private async summaryMapForMonth(month: string, employees: Employee[]) {
+    const out = new Map<number, { present: number; late: number; absent: number; ot_hours: number }>();
+    for (let index = 0; index < employees.length; index += 100) {
+      const batch = employees.slice(index, index + 100);
+      const rows = await callService('/internal/v1/summary/batch', {
+        method: 'POST',
+        baseUrl: process.env.ATTENDANCE_SERVICE_URL || DEFAULT_URLS.attendance,
+        timeoutEnv: 'ATTENDANCE_SERVICE_TIMEOUT_MS',
+        serviceName: 'Attendance Service',
+        passThrough4xx: true,
+        body: { month, employees: batch.map((employee) => ({ id: employee.id, start_date: employee.start_date || '' })) },
+      }) as Array<{ employee_id: number; summary: Summary }>;
+      for (const row of rows || []) {
+        out.set(Number(row.employee_id), {
+          present: Number(row.summary?.present || 0),
+          late: Number(row.summary?.late || 0),
+          absent: Number(row.summary?.absent || 0),
+          ot_hours: Number(row.summary?.ot_hours || 0),
+        });
+      }
+    }
+    return out;
+  }
+
+  async previewBonus(periodId: number, kind: 'attendance' | 'year_end' | 'performance', yearOverride?: number) {
+    const period = this.requirePeriod(periodId);
+    if (kind !== 'attendance' && kind !== 'year_end' && kind !== 'performance') throw new BadRequestException('Loại thưởng không hợp lệ');
+    const month = String(period.month);
+    const year = yearOverride ? Number(yearOverride) : Number(month.slice(0, 4));
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new BadRequestException('Năm tính thưởng không hợp lệ');
+    const policy = this.getBonusPolicy();
+    const employeesRaw = await this.dependency('/internal/v1/employees', 'employee', 'EMPLOYEE_SERVICE_TIMEOUT_MS') as Employee[];
+    const employees = (employeesRaw || []).filter((employee) => employee.status !== 'Nghỉ việc');
+
+    const items: Array<{ employee_id: number; code: string; name: string; late: number; absent: number; ot_hours?: number; grade?: string; months?: number; amount: number; note: string }> = [];
+    if (kind === 'attendance' || kind === 'performance') {
+      const map = await this.summaryMapForMonth(month, employees);
+      const salaryRows = kind === 'performance' ? this.db.prepare('SELECT * FROM employee_salary').all() as unknown as Salary[] : [];
+      const salaryMap = new Map(salaryRows.map((row) => [Number(row.employee_id), row]));
+      for (const employee of employees) {
+        const stat = map.get(employee.id) || { present: 0, late: 0, absent: 0, ot_hours: 0 };
+        if (kind === 'attendance') {
+          const r = calcAttendanceBonus(stat, policy);
+          items.push({ employee_id: employee.id, code: employee.code, name: employee.name, late: stat.late, absent: stat.absent, amount: r.amount, note: r.note });
+        } else {
+          const salary = salaryMap.get(employee.id);
+          const r = calcPerformanceBonus(stat, salary ? Number(salary.base_salary) : 0, policy);
+          items.push({ employee_id: employee.id, code: employee.code, name: employee.name, late: stat.late, absent: stat.absent, ot_hours: stat.ot_hours, grade: r.grade, amount: r.amount, note: r.note });
+        }
+      }
+    } else {
+      const salaryRows = this.db.prepare('SELECT * FROM employee_salary').all() as unknown as Salary[];
+      const salaryMap = new Map(salaryRows.map((row) => [Number(row.employee_id), row]));
+      const totals = new Map<number, { late: number; absent: number }>();
+      for (let m = 1; m <= 12; m++) {
+        const map = await this.summaryMapForMonth(`${year}-${String(m).padStart(2, '0')}`, employees);
+        for (const employee of employees) {
+          const cur = totals.get(employee.id) || { late: 0, absent: 0 };
+          const val = map.get(employee.id);
+          cur.late += val ? val.late : 0;
+          cur.absent += val ? val.absent : 0;
+          totals.set(employee.id, cur);
+        }
+      }
+      for (const employee of employees) {
+        const stat = totals.get(employee.id) || { late: 0, absent: 0 };
+        const salary = salaryMap.get(employee.id);
+        const r = calcYearEndBonus({ year, start_date: employee.start_date, base_salary: salary ? Number(salary.base_salary) : 0, late: stat.late, absent: stat.absent }, policy);
+        items.push({ employee_id: employee.id, code: employee.code, name: employee.name, late: stat.late, absent: stat.absent, months: r.months, amount: r.amount, note: r.note });
+      }
+    }
+    return { kind, month, year, policy, items };
+  }
+
+  applyBonusSuggestions(periodId: number, kind: 'attendance' | 'year_end' | 'performance', items: Array<{ employee_id: number; amount: number; note?: string }>) {
+    const period = this.requirePeriod(periodId);
+    if (period.status !== 'Nháp') throw new BadRequestException('Kỳ lương đã chốt, không thể cập nhật thưởng');
+    const tag = kind === 'attendance' ? 'auto:attendance' : kind === 'year_end' ? 'auto:year_end' : kind === 'performance' ? 'auto:performance' : '';
+    if (!tag) throw new BadRequestException('Loại thưởng không hợp lệ');
+    const valid = items
+      .map((item) => ({ employee_id: positiveId(item.employee_id), amount: Math.round(Number(item.amount)), note: String(item.note || '').slice(0, 200) }))
+      .filter((item) => Number.isInteger(item.amount) && item.amount > 0);
+    const result = this.transaction(() => {
+      const removed = this.db.prepare("DELETE FROM payroll_adjustments WHERE period_id = ? AND type = 'bonus' AND created_by = ?")
+        .run(periodId, tag).changes;
+      const insert = this.db.prepare(`INSERT INTO payroll_adjustments(period_id, employee_id, type, amount, note, created_by)
+        VALUES (?, ?, 'bonus', ?, ?, ?)`);
+      for (const item of valid) insert.run(periodId, item.employee_id, item.amount, item.note || 'Thưởng tự động', tag);
+      return removed;
+    });
+    return { ok: true, applied: valid.length, replaced_previous: Number(result || 0) };
   }
 
   listPeriods(employeeId?: number) {
@@ -460,6 +1065,7 @@ export class PayrollService implements OnModuleDestroy {
     const to = `${month}-${String(new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate()).padStart(2, '0')}`;
     const cutoff = asOf < to ? asOf : to;
     const settingsPromise = this.dependency('/internal/v1/settings', 'config', 'CONFIG_SERVICE_TIMEOUT_MS');
+    const holidaysPromise = this.dependency(`/internal/v1/holidays?from=${from}&to=${to}`, 'config', 'CONFIG_SERVICE_TIMEOUT_MS');
     const attendanceRequest = salary
       ? callService('/internal/v1/summary/batch', {
         method: 'POST',
@@ -470,17 +1076,22 @@ export class PayrollService implements OnModuleDestroy {
         body: { month, employees: [{ id: employee.id, start_date: employee.start_date || '' }] },
       })
       : Promise.resolve([]);
-    const [settingsValue, attendanceResult, overtimeResult] = await Promise.all([
+    const [settingsValue, holidaysValue, attendanceResult, overtimeResult] = await Promise.all([
       settingsPromise,
+      holidaysPromise,
       attendanceRequest,
       salary && cutoff >= from
-        ? this.dependency(`/internal/v1/overtime/approved-hours?month=${encodeURIComponent(month)}&to=${encodeURIComponent(cutoff)}`,
+        ? this.dependency(`/internal/v1/overtime/approved-detail?month=${encodeURIComponent(month)}&to=${encodeURIComponent(cutoff)}`,
           'leave', 'LEAVE_SERVICE_TIMEOUT_MS')
         : Promise.resolve([]),
     ]);
     if (!settingsValue || typeof settingsValue !== 'object' || Array.isArray(settingsValue)) {
       throw new Error('Config Service returned invalid settings');
     }
+    if (!Array.isArray(holidaysValue)) {
+      throw new Error('Config Service returned invalid holidays');
+    }
+    const holidays = new Set((holidaysValue as Array<{ date: string }>).map((holiday) => String(holiday.date)));
     const attendanceRows = attendanceResult as Array<{ employee_id: number; summary: Summary; days: AttendanceDay[] }>;
     const attendance = attendanceRows.find((row) => row.employee_id === employeeId);
     let creditedDays = 0;
@@ -495,12 +1106,16 @@ export class PayrollService implements OnModuleDestroy {
     }
     creditedDays = round2(creditedDays);
     const stdDays = attendance ? attendance.summary.std_days : 0;
-    const overtimeRows = overtimeResult as Array<{ employee_id: number; hours: number }>;
-    const overtimeHours = overtimeRows.find((row) => row.employee_id === employeeId)?.hours || 0;
+    const overtimeRows = Array.isArray(overtimeResult) ? overtimeResult as OvertimeDetailRow[] : [];
     const settings = settingsValue as Record<string, string>;
-    const overtimePay = salary && stdDays > 0
-      ? Math.round((salary.base_salary / stdDays / 8) * overtimeHours * Number(settings.overtime_rate || 1.5))
-      : 0;
+    const employeeOvertime = reconcileOvertimeRows(
+      overtimeRows
+        .filter((row) => Number(row.employee_id) === employeeId)
+        .map((row) => ({ date: String(row.date), hours: Number(row.hours) || 0 })),
+      attendance ? attendance.days : [],
+      String(settings.overtime_mode || 'require_approval'),
+    );
+    const overtimePay = calcOvertimePay(salary ? salary.base_salary : 0, stdDays, employeeOvertime, settings, holidays).pay;
     const accruedGross = salary && salary.base_salary > 0 && stdDays > 0
       ? Math.round((salary.base_salary + salary.allowance) * Math.min(1, creditedDays / stdDays)) + overtimePay
       : 0;
@@ -597,7 +1212,13 @@ export class PayrollService implements OnModuleDestroy {
       throw new Error('Config Service returned invalid payroll settings');
     }
     const settings = settingsValue as Record<string, string>;
-    const attendanceSummaries: Array<{ employee_id: number; summary: Summary }> = [];
+    const daysInMonth = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate();
+    const monthEnd = `${month}-${String(daysInMonth).padStart(2, '0')}`;
+    const holidaysValue = await this.dependency(`/internal/v1/holidays?from=${month}-01&to=${monthEnd}`,
+      'config', 'CONFIG_SERVICE_TIMEOUT_MS');
+    if (!Array.isArray(holidaysValue)) throw new Error('Config Service returned invalid holidays');
+    const holidays = new Set((holidaysValue as Array<{ date: string }>).map((holiday) => String(holiday.date)));
+    const attendanceSummaries: Array<{ employee_id: number; summary: Summary; days?: AttendanceDay[] }> = [];
     for (let index = 0; index < active.length; index += 100) {
       const batch = active.slice(index, index + 100);
       const summaries = await callService('/internal/v1/summary/batch', {
@@ -607,11 +1228,20 @@ export class PayrollService implements OnModuleDestroy {
         serviceName: 'Attendance Service',
         passThrough4xx: true,
         body: { month, employees: batch.map((employee) => ({ id: employee.id, start_date: employee.start_date || '' })) },
-      }) as Array<{ employee_id: number; summary: Summary }>;
+      }) as Array<{ employee_id: number; summary: Summary; days?: AttendanceDay[] }>;
       attendanceSummaries.push(...summaries);
     }
-    const overtimeRows = await this.dependency(`/internal/v1/overtime/approved-hours?month=${encodeURIComponent(month)}`,
-      'leave', 'LEAVE_SERVICE_TIMEOUT_MS') as Array<{ employee_id: number; hours: number }>;
+    const overtimeRows = await this.dependency(`/internal/v1/overtime/approved-detail?month=${encodeURIComponent(month)}`,
+      'leave', 'LEAVE_SERVICE_TIMEOUT_MS');
+    if (!Array.isArray(overtimeRows)) throw new Error('Leave Service returned invalid overtime detail');
+    const overtimeByEmployee = groupOvertimeByEmployee(overtimeRows as OvertimeDetailRow[]);
+    const attendanceDaysById = new Map(attendanceSummaries.map((row) => [row.employee_id, row.days || []]));
+    const historyByEmployee = new Map<number, Array<{ effective_from: string; base_salary: number; allowance: number; exempt_allowance: number }>>();
+    for (const row of this.salaryHistoryForEmployees(active.map((employee) => employee.id)) as Array<{ employee_id: number; effective_from: string; base_salary: number; allowance: number; exempt_allowance: number }>) {
+      const list = historyByEmployee.get(Number(row.employee_id)) || [];
+      list.push(row);
+      historyByEmployee.set(Number(row.employee_id), list);
+    }
     const salaryRows = this.db.prepare('SELECT * FROM employee_salary').all() as unknown as Salary[];
     const salaries = new Map(salaryRows.map((salary) => [salary.employee_id, salary]));
     const adjustmentRows = this.db.prepare(`SELECT employee_id, type, SUM(amount) amount
@@ -625,7 +1255,6 @@ export class PayrollService implements OnModuleDestroy {
       adjustments.set(row.employee_id, current);
     });
     const attendanceById = new Map(attendanceSummaries.map((summary) => [summary.employee_id, summary.summary]));
-    const overtimeById = new Map(overtimeRows.map((row) => [row.employee_id, row.hours]));
     const skipped: string[] = [];
     const negative: string[] = [];
     const slips: PayslipInput[] = [];
@@ -637,12 +1266,16 @@ export class PayrollService implements OnModuleDestroy {
       }
       const summary = attendanceById.get(employee.id);
       if (!summary) throw new Error(`Attendance Service omitted employee ${employee.id} from payroll summary`);
-      const overtimeHours = overtimeById.get(employee.id) || 0;
-      const overtimePay = summary.std_days > 0
-        ? Math.round((salary.base_salary / summary.std_days / 8) * overtimeHours * Number(settings.overtime_rate || 1.5))
-        : 0;
+      const otRows = reconcileOvertimeRows(
+        overtimeByEmployee.get(employee.id) || [],
+        attendanceDaysById.get(employee.id) || [],
+        String(settings.overtime_mode || 'require_approval'),
+      );
+      const overtime = calcOvertimePay(salary.base_salary, summary.std_days, otRows, settings, holidays);
+      const prorated = prorateMonthlySalary(month, attendanceDaysById.get(employee.id) || [], summary, salary,
+        historyByEmployee.get(employee.id) || []);
       const calculated = calcPayslip(salary, summary, settings, adjustments.get(employee.id) || {},
-        { hours: overtimeHours, pay: overtimePay });
+        { hours: overtime.hours, pay: overtime.pay }, prorated);
       if (calculated.net < 0) negative.push(`${employee.code} - ${employee.name}`);
       slips.push({
         period_id: periodId,
@@ -677,7 +1310,7 @@ export class PayrollService implements OnModuleDestroy {
         slip.taxable, slip.tax, slip.net, slip.bonus, slip.penalty, slip.advance, slip.overtime_hours, slip.overtime_pay,
       ));
     });
-    const end = `${month}-${String(new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate()).padStart(2, '0')}`;
+    const end = monthEnd;
     return {
       count: slips.length,
       skipped,
@@ -872,9 +1505,69 @@ class PayrollController {
 
   @Put('/internal/v1/payroll/salaries/:employeeId')
   upsertSalary(@Headers('x-internal-service-token') token: string | undefined, @Param('employeeId') employeeId: string,
-    @Body() body: Omit<Salary, 'employee_id'>) {
+    @Body() body: Omit<Salary, 'employee_id'> & { effective_from?: string; note?: string; created_by?: string; start_date?: string }) {
     this.authorize(token);
-    return this.payroll.upsertSalary(positiveId(employeeId), body);
+    return this.payroll.upsertSalary(positiveId(employeeId), body, {
+      effective_from: body?.effective_from, note: body?.note, created_by: body?.created_by, start_date: body?.start_date,
+    });
+  }
+
+  @Post('/internal/v1/payroll/salaries/:employeeId/sync-tenure')
+  syncTenure(@Headers('x-internal-service-token') token: string | undefined, @Param('employeeId') employeeId: string,
+    @Body() body: { start_date?: string; created_by?: string }) {
+    this.authorize(token);
+    return this.payroll.applyTenureMilestones(positiveId(employeeId), String(body?.start_date || ''), String(body?.created_by || 'system'));
+  }
+
+  @Delete('/internal/v1/payroll/salaries/:employeeId')
+  deleteSalary(@Headers('x-internal-service-token') token: string | undefined, @Param('employeeId') employeeId: string) {
+    this.authorize(token);
+    return this.payroll.deleteSalary(positiveId(employeeId));
+  }
+
+  @Get('/internal/v1/payroll/salaries/:employeeId/history')
+  salaryHistory(@Headers('x-internal-service-token') token: string | undefined, @Param('employeeId') employeeId: string) {
+    this.authorize(token);
+    return this.payroll.salaryHistory(positiveId(employeeId));
+  }
+
+  @Get('/internal/v1/payroll/position-allowances')
+  positionAllowanceRules(@Headers('x-internal-service-token') token: string | undefined) {
+    this.authorize(token);
+    return this.payroll.listPositionAllowanceRules();
+  }
+
+  @Put('/internal/v1/payroll/position-allowances/:positionId')
+  savePositionAllowanceRule(@Headers('x-internal-service-token') token: string | undefined, @Param('positionId') positionId: string,
+    @Body() body: { base_salary?: number; allowance: number; exempt_allowance: number; updated_by?: string }) {
+    this.authorize(token);
+    return this.payroll.upsertPositionAllowanceRule(positiveId(positionId), body || {});
+  }
+
+  @Get('/internal/v1/payroll/bonus-policy')
+  bonusPolicy(@Headers('x-internal-service-token') token: string | undefined) {
+    this.authorize(token);
+    return this.payroll.getBonusPolicy();
+  }
+
+  @Put('/internal/v1/payroll/bonus-policy')
+  updateBonusPolicy(@Headers('x-internal-service-token') token: string | undefined, @Body() body: Record<string, unknown>) {
+    this.authorize(token);
+    return this.payroll.updateBonusPolicy(body || {});
+  }
+
+  @Get('/internal/v1/payroll/periods/:id/bonus-preview')
+  bonusPreview(@Headers('x-internal-service-token') token: string | undefined, @Param('id') id: string,
+    @Query('kind') kind: string, @Query('year') year?: string) {
+    this.authorize(token);
+    return this.payroll.previewBonus(positiveId(id), kind as 'attendance' | 'year_end' | 'performance', year ? Number(year) : undefined);
+  }
+
+  @Post('/internal/v1/payroll/periods/:id/bonus-apply')
+  applyBonusSuggestions(@Headers('x-internal-service-token') token: string | undefined, @Param('id') id: string,
+    @Body() body: { kind: 'attendance' | 'year_end' | 'performance'; items: Array<{ employee_id: number; amount: number; note?: string }> }) {
+    this.authorize(token);
+    return this.payroll.applyBonusSuggestions(positiveId(id), body?.kind, Array.isArray(body?.items) ? body.items : []);
   }
 
   @Get('/internal/v1/payroll/periods')

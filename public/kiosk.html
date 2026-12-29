@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#176FA8">
+<title>Kiosk chấm công — Quét khuôn mặt</title>
+<style>
+:root{
+--bg:#F5F7F9;--card:#fff;--tx:#1B3042;--mut:#62788B;--bd:#DEE4E9;
+--pri:#167FC1;--pri-h:#106CA8;--pri-tx:#125F95;--on-pri:#fff;--pri2:#E1F1FC;
+--ok:#17734B;--okb:#E0F4E9;--bad:#B3383B;--badb:#FDE8E7;--wa:#8B5B06;--wab:#FFF2D4;
+--sh:0 2px 6px rgba(25,74,108,.06),0 18px 40px -24px rgba(26,91,135,.35)}
+@media (prefers-color-scheme:dark){:root{
+--bg:#101D29;--card:#172837;--tx:#E7F1F8;--mut:#9BB0C1;--bd:#294153;
+--pri:#58B3EA;--pri-h:#7AC6F2;--pri-tx:#85CFF5;--on-pri:#08283B;--pri2:#1B3B50;
+--ok:#77D2A0;--okb:#1A3E33;--bad:#F39A99;--badb:#45262B;--wa:#F1C36E;--wab:#443719;
+--sh:0 2px 12px rgba(0,0,0,.25)}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--tx);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+header{display:flex;align-items:center;justify-content:space-between;padding:16px 28px;background:var(--card);border-bottom:1px solid var(--bd)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:17px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--pri)}
+.clock{font-variant-numeric:tabular-nums;font-size:16px;color:var(--mut)}
+main{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
+.stage{width:min(560px,100%);background:var(--card);border:1px solid var(--bd);border-radius:22px;box-shadow:var(--sh);padding:26px;text-align:center}
+h1{margin:0 0 6px;font-size:24px}
+.sub{color:var(--mut);margin:0 0 20px;font-size:14px}
+.frame{position:relative;width:100%;aspect-ratio:4/3;border-radius:18px;overflow:hidden;background:#0e2233;border:2px solid var(--bd)}
+video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.frame .hint{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:#E2F2FC;padding:20px;background:rgba(9,26,38,.72)}
+.ring{width:96px;height:96px;border:3px solid rgba(255,255,255,.35);border-radius:50%;display:flex;align-items:center;justify-content:center}
+.ring svg{width:52px;height:52px;fill:none;stroke:#E2F2FC;stroke-width:2}
+.frame.scanning .ring{border-color:var(--pri);border-top-color:transparent;animation:spin 1s linear infinite}
+.frame.scanning{border-color:var(--pri)}
+.frame.ok{border-color:var(--ok)}
+.frame.bad{border-color:var(--bad)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.status{margin-top:18px;font-size:17px;font-weight:500;min-height:28px}
+.status.ok{color:var(--ok)}.status.bad{color:var(--bad)}.status.mut{color:var(--mut)}
+.result{margin-top:12px;padding:14px 18px;border-radius:14px;display:none}
+.result.show{display:block}
+.result.ok{background:var(--okb);color:var(--ok)}
+.result.bad{background:var(--badb);color:var(--bad)}
+.result .name{font-size:22px;font-weight:600;display:block}
+.result .meta{font-size:14px;opacity:.9}
+.tabs{display:flex;gap:8px;justify-content:center;margin-bottom:18px}
+.tab{border:1px solid var(--bd);background:var(--card);color:var(--mut);padding:8px 18px;border-radius:99px;cursor:pointer;font-weight:600;font-size:14px}
+.tab.on{background:var(--pri);color:var(--on-pri);border-color:var(--pri)}
+.enroll-form{display:none;margin-top:16px;text-align:left}
+.enroll-form.show{display:block}
+.enroll-form label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+.enroll-form input{width:100%;padding:10px 14px;border:1px solid var(--bd);border-radius:12px;background:var(--card);color:var(--tx);font:inherit}
+.controls{margin-top:18px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.btn{border:0;background:var(--pri);color:var(--on-pri);padding:11px 22px;border-radius:99px;cursor:pointer;font-weight:600}
+.btn:hover{background:var(--pri-h)}
+.btn.g{background:var(--pri2);color:var(--pri-tx)}
+footer{padding:12px 28px;text-align:center;color:var(--mut);font-size:12.5px}
+</style></head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>Kiosk chấm công · Quét khuôn mặt</div>
+  <div class="clock" id="clock"></div>
+</header>
+<main>
+  <div class="stage">
+    <div class="tabs">
+      <button class="tab on" id="tabScan" onclick="setMode('scan')">Quét chấm công</button>
+      <button class="tab" id="tabEnroll" onclick="setMode('enroll')">Đăng ký mẫu lần đầu</button>
+    </div>
+    <h1 id="title">Bước lên và nhìn vào camera</h1>
+    <p class="sub" id="sub">Hệ thống tự nhận diện khuôn mặt và chấm công — không cần đăng nhập</p>
+    <div class="frame" id="frame">
+      <video id="video" muted playsinline autoplay></video>
+      <div class="hint" id="hint">
+        <div class="ring"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3.2"/></svg></div>
+        <div id="hintText">Đang khởi động camera…</div>
+      </div>
+    </div>
+    <div class="enroll-form" id="enrollForm">
+      <label>Email tài khoản</label>
+      <input id="enrollEmail" type="email" autocomplete="username" placeholder="ten@congty.com" oninput="syncConsent()" onchange="syncConsent()">
+      <label>Mật khẩu</label>
+      <input id="enrollPassword" type="password" autocomplete="current-password" placeholder="Mật khẩu tài khoản">
+      <div id="consentRow">
+        <label style="display:flex;gap:8px;align-items:flex-start;margin-top:12px;font-weight:500;cursor:pointer;background:#fff8e6;border:1.5px solid #f0b429;border-radius:8px;padding:10px 12px;color:#1f2937"><input id="enrollConsent" type="checkbox" style="width:18px;height:18px;margin-top:2px;flex:none"><span>Tôi đồng ý để hệ thống xử lý dữ liệu khuôn mặt nhằm xác minh chấm công. Ảnh chỉ xử lý nội bộ, không lưu ảnh thô, mẫu được mã hóa và xóa khi nghỉ việc.</span></label>
+      </div>
+      <div id="consentSaved" class="mut" style="display:none;margin-top:12px">Bạn đã đồng ý xử lý dữ liệu khuôn mặt cho tài khoản này ở lần đăng ký trước — không cần tích lại.</div>
+      <div class="mut" style="margin-top:8px">Kiosk không đăng nhập nên lần đầu cần xác nhận email + mật khẩu tài khoản. Sau khi đăng ký, mọi lần chấm công chỉ cần đứng trước camera. Nếu bạn đang đăng nhập HRM, hãy đăng ký ngay trong mục <b>Quét khuôn mặt</b> — không cần nhập lại mật khẩu.</div>
+    </div>
+    <div class="status mut" id="status">Sẵn sàng</div>
+    <div class="result" id="result"></div>
+    <div class="controls">
+      <button class="btn" id="scanBtn" onclick="scanNow(true)" disabled>Quét ngay</button>
+      <button class="btn" id="enrollBtn" onclick="enrollNow()" style="display:none" disabled>Chụp &amp; đăng ký</button>
+      <button class="btn g" onclick="startCamera()">Bật lại camera</button>
+      <a href="/" class="btn g" style="text-decoration:none">Về trang HRM</a>
+    </div>
+  </div>
+</main>
+<footer>Ảnh chỉ xử lý nội bộ để xác minh chấm công · Chặn ảnh in và màn hình chiếu</footer>
+<script src="face-scan.js"></script>
+<script>
+var video=$('video'),frame=$('frame'),hint=$('hint'),hintText=$('hintText'),statusEl=$('status'),resultEl=$('result'),scanBtn=$('scanBtn'),enrollBtn=$('enrollBtn'),enrollForm=$('enrollForm');
+var stream=null,busy=false,mode='scan',scanner=null,resultTimer=null;
+var RESULT_HOLD_MS=4500;
+function $(id){return document.getElementById(id)}
+function tick(){var d=new Date();$('clock').textContent=d.toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit',second:'2-digit'})+' · '+d.toLocaleDateString('vi-VN')}
+tick();setInterval(tick,1000);
+function setStatus(text,cls){statusEl.textContent=text;statusEl.className='status '+(cls||'mut')}
+function showResult(html,cls){resultEl.innerHTML=html;resultEl.className='result show '+(cls||'ok')}
+function clearResult(){resultEl.className='result';resultEl.innerHTML=''}
+function showHint(text){hint.style.display='flex';hintText.textContent=text||'Đang khởi động camera…'}
+function hideHint(){hint.style.display='none'}
+function idle(){
+  busy=false;frame.className='frame';
+  if(stream&&mode==='scan'){hideHint()}else if(!stream){showHint('Đang khởi động camera…')}
+  scanBtn.disabled=!stream||mode!=='scan';
+  enrollBtn.disabled=!stream||mode!=='enroll';
+}
+function ensureScanner(){
+  if(scanner)return scanner;
+  scanner=FaceScan.createScanner({
+    video:video,
+    presenceUrl:'/api/kiosk-scan/presence',
+    intervalMs:350,hitsNeeded:2,emptyNeeded:2,
+    onPresent:function(){scanNow(false)},
+    onWaiting:function(){if(!busy&&mode==='scan'&&stream){setStatus('Đang chờ khuôn mặt…','mut')}},
+    onError:function(e){if(!busy&&mode==='scan'&&e&&e.status===429){setStatus('Hệ thống đang bận, vui lòng đợi giây lát…','mut')}}
+  });
+  return scanner;
+}
+function setMode(m){
+  mode=m;busy=false;if(resultTimer){clearTimeout(resultTimer);resultTimer=null}
+  clearResult();
+  $('tabScan').className='tab'+(m==='scan'?' on':'');
+  $('tabEnroll').className='tab'+(m==='enroll'?' on':'');
+  $('title').textContent=m==='scan'?'Bước lên và nhìn vào camera':'Đăng ký mẫu khuôn mặt';
+  $('sub').textContent=m==='scan'?'Hệ thống tự nhận diện khuôn mặt và chấm công — không cần đăng nhập':'Đăng ký 1 lần để dùng Kiosk quét nhanh về sau';
+  enrollForm.className='enroll-form'+(m==='enroll'?' show':'');
+  scanBtn.style.display=m==='scan'?'':'none';
+  enrollBtn.style.display=m==='enroll'?'':'none';
+  frame.className='frame';
+  if(m==='enroll'){
+    if(scanner)scanner.stop();
+    if(stream){hideHint()}else{showHint('Đang khởi động camera…')}
+    idle();
+    setStatus('Điền email + mật khẩu rồi bấm "Chụp & đăng ký"','mut');
+    syncConsent();
+    $('enrollEmail').focus();
+  }else{
+    if(stream){hideHint();idle();setStatus('Đang chờ khuôn mặt…','mut');
+      if(scanner){scanner.resume({requireLeave:false});scanner.start()}
+    }else{idle()}
+  }
+}
+function syncConsent(){
+  var email=($('enrollEmail').value||'').trim().toLowerCase();
+  var saved=false;
+  try{saved=Boolean(email&&localStorage.getItem('kiosk_consent:'+email))}catch(e){saved=false}
+  $('consentRow').style.display=saved?'none':'';
+  $('consentSaved').style.display=saved?'':'none';
+}
+function rememberConsent(email){
+  try{localStorage.setItem('kiosk_consent:'+String(email||'').trim().toLowerCase(),new Date().toISOString())}catch(e){}
+}
+async function startCamera(){
+  stopCamera();if(resultTimer){clearTimeout(resultTimer);resultTimer=null}clearResult();showHint('Đang khởi động camera…');
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){return fail('Trình duyệt chưa hỗ trợ camera. Mở trên HTTPS hoặc localhost và cấp quyền camera.')}
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false});
+    video.srcObject=stream;await video.play();
+    ensureScanner();
+    setMode(mode);
+  }catch(e){fail('Không mở được camera: '+e.message)}
+}
+function stopCamera(){if(scanner)scanner.stop();if(stream){stream.getTracks().forEach(function(t){t.stop()});stream=null}}
+function fail(msg){stopCamera();frame.className='frame bad';showHint('Camera chưa sẵn sàng');setStatus(msg,'bad');scanBtn.disabled=true;enrollBtn.disabled=true}
+async function captureThreeFrames(){
+  var frames=[];
+  for(var i=0;i<3;i++){if(i>0)await new Promise(function(r){setTimeout(r,100)});frames.push(FaceScan.captureFrame(video,0.82))}
+  return frames;
+}
+async function api(path,body){
+  var r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+  var d=await r.json().catch(function(){return{}});
+  if(!r.ok){var err=new Error(d.error||'Yêu cầu thất bại ('+r.status+')');err.status=r.status;throw err}
+  return d;
+}
+// Chỉ quét thành công mới bắt buộc người rờikhỏi khung rồi quay lại (tránh chấm lặp cùng một người).
+// Quét trượt / lỗi thì tự quét lại ngay sau khoảng chờ dù người vẫn đứng yên trước camera.
+function finishScan(holdMs,backoffMs,requireLeave){
+  var stayInFrame = requireLeave === false;
+  if(resultTimer)clearTimeout(resultTimer);
+  resultTimer=setTimeout(function(){
+    resultTimer=null;
+    if(mode!=='scan')return;
+    idle();
+    if(stream){frame.className='frame';hideHint()}
+    if(scanner)scanner.resume({requireLeave:!stayInFrame,delayMs:backoffMs||0});
+    if(stayInFrame){setStatus('Chưa nhận diện được — hệ thống tự quét lại ngay…','mut')}
+  },holdMs||RESULT_HOLD_MS);
+}
+async function scanNow(manual){
+  if(mode!=='scan'||busy||!stream||!video.videoWidth)return;
+  if(scanner)scanner.pause();
+  busy=true;if(resultTimer){clearTimeout(resultTimer);resultTimer=null}
+  hideHint();frame.className='frame scanning';clearResult();
+  setStatus('Đang nhận diện khuôn mặt…','mut');scanBtn.disabled=true;
+  var holdMs=RESULT_HOLD_MS,backoffMs=0,requireLeave=true;
+  try{
+    var frames=await captureThreeFrames();
+    var ch=await api('/api/kiosk-scan/challenge');
+    var res=await api('/api/kiosk-scan/scan',{challenge_id:ch.challenge_id,nonce:ch.nonce,frames:frames});
+    if(res.ok){
+      frame.className='frame ok';
+      setStatus('Chấm công thành công'+(res.shift_name?' · '+esc(res.shift_name):''),'ok');
+      var meta=esc(res.employee.code||('NV #'+res.employee.id))+(res.employee.department?' · '+esc(res.employee.department):'')+
+        ' · Đã xác nhận '+esc(res.time)+
+        (res.ot_hours>0?'<br>Giờ tăng ca ghi nhận: '+esc(res.ot_hours)+' giờ':'');
+      showResult('<span class="name">'+esc(res.employee.name)+'</span><span class="meta">'+meta+'</span>','ok');
+      holdMs=6000;
+    }else if(res.code==='SCAN_OUTSIDE_SHIFT'){
+      frame.className='frame bad';
+      var msgOut=res.message||'Giờ quét ngoài khung ca được gán';
+      setStatus(msgOut,'bad');
+      showResult('<span class="name">'+esc(res.employee?res.employee.name:'Ngoài khung ca')+' · Ngoài khung ca</span><span class="meta">'+esc(msgOut)+'</span>','bad');
+      holdMs=6000;
+    }else{
+      frame.className='frame bad';
+      setStatus('Không nhận diện được khuôn mặt','bad');
+      showResult('<span class="name">Chưa nhận diện được</span><span class="meta">Hệ thống tự quét lại ngay — bạn cứ nhìn thẳng vào camera, đủ sáng. Nếu chưa có mẫu khuôn mặt, hãy bấm "Đăng ký mẫu lần đầu".</span>','bad');
+      holdMs=800;requireLeave=false;
+    }
+  }catch(e){
+    frame.className='frame bad';
+    var errMsg=e.message||'Không thể kết nối máy chủ';
+    setStatus(errMsg,'bad');
+    showResult('<span class="name">Chưa thành công</span><span class="meta">'+esc(errMsg)+'</span>','bad');
+    holdMs=1800;requireLeave=false;
+    if(e.status===429)backoffMs=20000;
+  }
+  finishScan(holdMs,backoffMs,requireLeave);
+}
+async function enrollNow(){
+  if(mode!=='enroll'||busy||!stream||!video.videoWidth)return;
+  var email=$('enrollEmail').value.trim(),password=$('enrollPassword').value;
+  if(!email||!password){setStatus('Vui lòng nhập email và mật khẩu','bad');return}
+  var savedConsent=false;
+  try{savedConsent=Boolean(localStorage.getItem('kiosk_consent:'+email.toLowerCase()))}catch(e){savedConsent=false}
+  var consentGiven=savedConsent||$('enrollConsent').checked;
+  if(!consentGiven){setStatus('Bạn cần đồng ý xử lý dữ liệu khuôn mặt trước khi đăng ký','bad');return}
+  busy=true;frame.className='frame scanning';hideHint();clearResult();
+  setStatus('Đang kiểm tra tài khoản và chụp mẫu…','mut');enrollBtn.disabled=true;
+  try{
+    var ch=await api('/api/kiosk-scan/challenge');
+    var frameData=FaceScan.captureFrame(video,0.85);
+    var res=await api('/api/kiosk-scan/enroll',{challenge_id:ch.challenge_id,nonce:ch.nonce,email:email,password:password,frame:frameData,consent:consentGiven});
+    rememberConsent(email);
+    $('enrollPassword').value='';
+    frame.className='frame ok';
+    setStatus('Đăng ký thành công','ok');
+    showResult('<span class="name">'+esc(res.employee.name||email)+'</span><span class="meta">'+(res.status==='approved'?'Mẫu đã được tự động duyệt. Hệ thống chuyển sang chế độ quét — bạn chỉ cần đứng trước camera.':'Mẫu đã gửi, chờ HR duyệt.')+'</span>','ok');
+    if(resultTimer)clearTimeout(resultTimer);
+    resultTimer=setTimeout(function(){resultTimer=null;setMode('scan')},5000);
+  }catch(e){
+    frame.className='frame bad';
+    setStatus(e.message||'Đăng ký thất bại','bad');
+    showResult('<span class="name">Chưa đăng ký được</span><span class="meta">'+esc(e.message||'Vui lòng thử lại')+'</span>','bad');
+    busy=false;enrollBtn.disabled=!stream;
+  }
+}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]})}
+startCamera();
+</script></body></html>

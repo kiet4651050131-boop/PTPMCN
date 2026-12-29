@@ -24,6 +24,19 @@ function upsertPayrollSalary(employeeId, salary) {
   });
 }
 
+function deletePayrollSalary(employeeId) {
+  return callPayrollService(`/internal/v1/payroll/salaries/${encodeURIComponent(employeeId)}`, {
+    method: 'DELETE',
+  });
+}
+
+function syncTenureRaises(employeeId, startDate, createdBy) {
+  return callPayrollService(`/internal/v1/payroll/salaries/${encodeURIComponent(employeeId)}/sync-tenure`, {
+    method: 'POST',
+    body: { start_date: String(startDate || ''), created_by: createdBy || 'system' },
+  });
+}
+
 function payrollPeriods(employeeId) {
   const query = employeeId ? `?employee_id=${encodeURIComponent(employeeId)}` : '';
   return callPayrollService(`/internal/v1/payroll/periods${query}`);
@@ -130,10 +143,53 @@ function payrollTrend() {
   return callPayrollService('/internal/v1/payroll/stats/trend');
 }
 
+function payrollSalaryHistory(employeeId) {
+  return callPayrollService(`/internal/v1/payroll/salaries/${encodeURIComponent(employeeId)}/history`);
+}
+
+function positionAllowanceRules() {
+  return callPayrollService('/internal/v1/payroll/position-allowances');
+}
+
+function savePositionAllowanceRule(positionId, body) {
+  return callPayrollService(`/internal/v1/payroll/position-allowances/${encodeURIComponent(positionId)}`, {
+    method: 'PUT', body,
+  });
+}
+
+function bonusPolicy() {
+  return callPayrollService('/internal/v1/payroll/bonus-policy');
+}
+
+function updateBonusPolicy(body) {
+  return callPayrollService('/internal/v1/payroll/bonus-policy', { method: 'PUT', body });
+}
+
+function bonusPreview(periodId, kind, year) {
+  const query = new URLSearchParams({ kind: String(kind || '') });
+  if (year) query.set('year', String(year));
+  return callPayrollService(`/internal/v1/payroll/periods/${encodeURIComponent(periodId)}/bonus-preview?${query}`);
+}
+
+function applyBonusSuggestions(periodId, body) {
+  return callPayrollService(`/internal/v1/payroll/periods/${encodeURIComponent(periodId)}/bonus-apply`, {
+    method: 'POST', body,
+  });
+}
+
 module.exports = {
   callPayrollService,
   payrollSalaries,
   upsertPayrollSalary,
+  deletePayrollSalary,
+  syncTenureRaises,
+  payrollSalaryHistory,
+  positionAllowanceRules,
+  savePositionAllowanceRule,
+  bonusPolicy,
+  updateBonusPolicy,
+  bonusPreview,
+  applyBonusSuggestions,
   payrollPeriods,
   payrollPeriod,
   createPayrollPeriod,

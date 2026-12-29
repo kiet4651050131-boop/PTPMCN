@@ -23,6 +23,8 @@ export async function bootstrap() {
   const host = process.env.CORE_HOST || '127.0.0.1';
   await app.listen(port, host);
   console.log(`HRM Core Service listening at http://${host}:${port}`);
+  const { startPayrollAutomationScheduler } = require('../payroll-automation');
+  startPayrollAutomationScheduler();
   return app;
 }
 
