@@ -525,7 +525,7 @@ export class AttendanceService implements OnModuleDestroy {
   }
 
   createManualRequest(input: { employee_id: number; date: string; check_in: string; check_out?: string | null; reason: string }) {
-    if (!validDate(input.date) || input.date > new Date().toISOString().slice(0, 10)) throw new BadRequestException('Manual attendance date is invalid');
+    if (!validDate(input.date) || input.date > new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' })) throw new BadRequestException('Manual attendance date is invalid');
     if (!validTime(input.check_in) || (input.check_out && !validTime(input.check_out))) throw new BadRequestException('Manual attendance time is invalid');
     if (input.check_out && input.check_out < input.check_in) throw new BadRequestException('Check-out must be after check-in');
     const reason = String(input.reason || '').trim().slice(0, 500);

@@ -124,7 +124,7 @@ function vDashSimple(d, attendanceMode, supplemental) {
   if (d.my_leave) k += kpi('Phép năm còn lại', d.my_leave.remaining, 'đã dùng ' + d.my_leave.used + ' / ' + d.my_leave.quota, 'leave') + kpi('Đơn của tôi đang chờ', d.my_pending, '', 'hourglass');
   if (k) h += '<div class="kpis">' + k + '</div>';
 
-  var today = d.today || new Date().toISOString().slice(0, 10);
+  var today = d.today || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
   if (me.role === 'employee' && d.my_leave) {
     var monthSummary = supplemental.summary || {}, credited = Number(monthSummary.present || 0) + Number(monthSummary.paid_leave || 0), standard = Number(monthSummary.std_days || 0), progress = standard ? Math.min(100, Math.round(credited / standard * 100)) : 0;
     h += '<div class="dash-grid"><section class="dash-panel"><h2>Chấm công tháng ' + thisMonth() + '</h2><div class="mut">' + credited + ' / ' + standard + ' ngày công được ghi nhận</div><div class="dash-progress"><i style="width:' + progress + '%"></i></div><div class="dash-stats"><div class="dash-stat"><b>' + Number(monthSummary.present || 0) + '</b><small>Ngày đi làm</small></div><div class="dash-stat"><b>' + Number(monthSummary.paid_leave || 0) + '</b><small>Nghỉ có lương</small></div><div class="dash-stat"><b>' + Number(monthSummary.absent || 0) + '</b><small>Ngày vắng</small></div></div></section><section class="dash-panel"><h2>Lối tắt</h2><div class="dash-shortcuts"><button class="dash-shortcut" onclick="go(\'att\')">' + ico('clock') + 'Bảng công</button><button class="dash-shortcut" onclick="go(\'leave\')">' + ico('leave') + 'Đơn nghỉ phép</button><button class="dash-shortcut" onclick="go(\'overtime\')">' + ico('clock') + 'Đề nghị tăng ca</button><button class="dash-shortcut" onclick="go(\'pay\')">' + ico('pay') + 'Phiếu lương</button></div></section></div>';
@@ -391,7 +391,7 @@ function attEdit(id, date, ci, co) {
   }, '<p class="mut">Để trống cả giờ vào và giờ ra để xóa dữ liệu ngày này.</p>');
 }
 function attManualReq() {
-  var today = new Date().toISOString().slice(0, 10);
+  var today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
   modal('Gửi yêu cầu chấm công thủ công', [['date', 'Ngày cần chấm công', 'date'], ['check_in', 'Giờ vào', 'time'], ['check_out', 'Giờ ra (không bắt buộc)', 'time'], ['reason', 'Lý do', 'area']], { date: today }, async function (v) {
     await api('/attendance/manual-requests', 'POST', v);
   }, '<p class="mut">Yêu cầu sẽ chờ Manager/HR duyệt. Chỉ sau khi được duyệt mới được tính vào bảng công.</p>', 'Gửi yêu cầu');
