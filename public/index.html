@@ -588,7 +588,9 @@ async function setupTwofaUI(token,user,msg){try{var r=await api('/auth/2fa/setup
 async function confirmTwofa(token,email){try{var r=await api('/auth/2fa/confirm','POST',{setup_token:token,code:$('setup_code').value});setTok(r.token);me=r.user;recoveryUI(r.recovery_codes)}catch(e){setupTwofaUI(token,{email:email},e.message)}}
 function recoveryUI(codes){$('app').innerHTML='<div class="auth"><div class="auth-r" style="margin:auto"><div class="auth-f"><h2>Lưu mã khôi phục</h2><div class="mut">Mỗi mã chỉ dùng được một lần. Hãy lưu an toàn trước khi tiếp tục.</div><div class="card" style="margin-top:18px;font:700 18px/2 monospace;letter-spacing:2px;user-select:all;text-align:center">'+codes.map(esc).join('<br>')+'</div><label><input id="recovery_saved" type="checkbox" style="width:auto;margin-right:8px">Tôi đã lưu các mã khôi phục</label><button id="recovery_continue" class="btn" style="width:100%;margin-top:18px" disabled onclick="view=\'dash\';render()">Tiếp tục vào hệ thống</button></div></div></div>';$('recovery_saved').onchange=function(){$('recovery_continue').disabled=!this.checked}}
 async function start2faSetup(){try{var r=await api('/auth/2fa/setup-authenticated','POST');setupTwofaUI(r.setup_token||'',r.user)}catch(e){toast(e.message,'error')}}
-function logout(){setTok(null);me=null;authUI('login')}
+function logout(){
+ if(TOKEN)fetch('/api/auth/logout',{method:'POST',headers:{Authorization:'Bearer '+TOKEN},keepalive:true}).catch(function(){});
+ setTok(null);me=null;authUI('login')}
 function forgotPasswordUI(msg,ok){
  $('app').onkeydown=function(e){if(e.key==='Enter')requestPasswordReset()};
  $('app').innerHTML='<div class="auth"><div class="auth-r" style="margin:auto"><div class="auth-f"><h2>Khôi phục mật khẩu</h2><div class="mut">Nhập email tài khoản. Nếu email hợp lệ, hệ thống sẽ gửi liên kết đặt lại mật khẩu.</div>'+

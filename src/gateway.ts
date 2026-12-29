@@ -287,6 +287,23 @@ export function createGateway(options: GatewayOptions = {}) {
   }
 
   app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'hrm-api-gateway' }));
+  app.post('/api/auth/logout', async (req, res) => {
+    const match = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+    if (!match) return res.status(401).json({ error: 'Chưa đăng nhập' });
+    try {
+      const response = await fetch(new URL('/internal/v1/auth/logout', identity).toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Service-Token': internalToken },
+        body: JSON.stringify({ token: match[1] }),
+        signal: AbortSignal.timeout(identityTimeoutMs),
+      });
+      identityCache.delete(match[1]);
+      if (!response.ok) return res.status(response.status === 401 ? 401 : 503).json({ error: 'Không đăng xuất được phiên này' });
+      return res.json({ ok: true });
+    } catch {
+      return res.status(503).json({ error: 'Dịch vụ xác thực tạm thời không khả dụng' });
+    }
+  });
   app.get('/api/service-status', async (req, res) => {
     const requestId = String(req.headers['x-request-id'] || '');
     const match = /^Bearer (.+)$/.exec(req.headers.authorization || '');

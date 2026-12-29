@@ -98,6 +98,10 @@ export class IdentityService implements OnModuleDestroy {
         must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
         created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
       );
+      CREATE TABLE IF NOT EXISTS revoked_tokens (
+        token_hash TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS password_reset_tokens (
         token_hash TEXT PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -411,6 +415,16 @@ export class IdentityService implements OnModuleDestroy {
     };
   }
 
+  logout(token: string) {
+    this.introspect(token);
+    const now = Math.floor(Date.now() / 1000);
+    this.db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(now);
+    // Token truy cập sống 8 giờ nên giữ trong danh sách chặn đủ 8 giờ.
+    this.db.prepare('INSERT OR IGNORE INTO revoked_tokens(token_hash, expires_at) VALUES (?, ?)')
+      .run(createHash('sha256').update(token).digest('hex'), now + 8 * 3600);
+    return { ok: true };
+  }
+
   introspect(token: string) {
     let decoded: string | { id?: number; purpose?: string };
     try {
@@ -421,6 +435,9 @@ export class IdentityService implements OnModuleDestroy {
     const id = typeof decoded === 'string' ? NaN : Number(decoded.id);
     if (typeof decoded === 'string' || (decoded.purpose && decoded.purpose !== 'access')) throw new UnauthorizedException('Phiên xác thực không phải token truy cập');
     if (!Number.isSafeInteger(id) || id < 1) throw new UnauthorizedException('Phiên đăng nhập hết hạn');
+    const revoked = this.db.prepare('SELECT 1 FROM revoked_tokens WHERE token_hash = ?')
+      .get(createHash('sha256').update(token).digest('hex'));
+    if (revoked) throw new UnauthorizedException('Phiên đăng nhập đã đăng xuất');
     const user = this.db.prepare(`SELECT id, email, name, role, must_change_password
       FROM users WHERE id = ?`).get(id) as IdentityUser | undefined;
     if (!user) throw new UnauthorizedException('Tài khoản không còn tồn tại');
@@ -743,6 +760,16 @@ class IdentityController {
   twofaStatus(@Headers('x-internal-service-token') token: string | undefined, @Query('user_id') userId: string) {
     this.authorize(token);
     return this.identityService.twofaStatus(Number(userId));
+  }
+
+  @Post('/internal/v1/auth/logout')
+  logout(
+    @Headers('x-internal-service-token') token: string | undefined,
+    @Body() body: { token: string },
+  ) {
+    this.authorize(token);
+    if (!body?.token) throw new BadRequestException('Token is required');
+    return this.identityService.logout(body.token);
   }
 
   @Post('/internal/v1/introspect')
