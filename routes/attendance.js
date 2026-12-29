@@ -220,6 +220,7 @@ router.put('/manual-requests/:id/decide', wrap(async (req, res) => {
   if (!request) return res.status(404).json({ error: 'Không tìm thấy yêu cầu chấm công' });
   const employee = await employeeById(request.employee_id);
   if (!employee) return res.status(404).json({ error: 'Không tìm thấy nhân viên' });
+  if (String(employee.email).toLowerCase() === String(req.user.email).toLowerCase()) return res.status(403).json({ error: 'Bạn không được tự duyệt yêu cầu của chính mình' });
   if (req.user.role === 'manager' && !(await L.canSeeEmp(req.user, employee.id))) return res.status(403).json({ error: 'Bạn không quản lý nhân viên này' });
   const action = String(req.body?.action || '');
   if (!['approve', 'reject'].includes(action)) return res.status(400).json({ error: 'Hành động không hợp lệ' });
